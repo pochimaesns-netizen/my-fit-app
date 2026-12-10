@@ -2,7 +2,7 @@
 // All records stay in this device's storage. AI features call the Claude API
 // directly from the browser with the user's own key (stored only on this device).
 
-const APP_VERSION = '1.0.4';
+const APP_VERSION = '1.0.5';
 const STORAGE_KEY = 'kitae.v1';
 const API_URL = 'https://api.anthropic.com/v1/messages';
 
@@ -1582,7 +1582,7 @@ function runDetailSheet(run) {
 /* ------------------------------------------------------------------ */
 /* FOOD                                                                */
 /* ------------------------------------------------------------------ */
-const photo = { file: null, previewUrl: '', memo: '', busy: false, result: null, error: '' };
+const photo = { file: null, previewUrl: '', memo: '', busy: false, result: null, error: '', fix: '', corrections: [] };
 
 function foodScreen() {
   const today = dateKey();
@@ -1672,7 +1672,7 @@ function photoBlock() {
     h('label', { class: 'field' }, h('span', { text: '食べたもの・メモ（写真なしでも推定できます）' }), memo));
   if (!photo.result) {
     wrap.append(h('div', { style: { marginTop: '12px' } },
-      h('button', { type: 'button', class: 'btn', style: domain('yellow'), disabled: photo.busy, text: photo.busy ? '推定しています…' : '推定する', onClick: runPhotoEstimate })));
+      h('button', { type: 'button', class: 'btn', style: domain('yellow'), disabled: photo.busy, text: photo.busy ? '推定しています…' : '推定する', onClick: () => runPhotoEstimate() })));
   }
   if (photo.error) wrap.append(h('p', { class: 'error-text', text: photo.error }));
   if (photo.result) {
@@ -1684,12 +1684,19 @@ function photoBlock() {
         h('div', { class: 'grow' }, h('div', { class: 'title', text: it.name }), it.kcal ? h('div', { class: 'desc', text: `約${Math.round(it.kcal)}kcal` }) : null),
         h('span', { class: 'figure', text: `${fmtNum(it.proteinG)}g` })))),
       photo.result.note ? h('p', { class: 'hint', text: photo.result.note }) : null,
+      photo.corrections.length ? h('p', { class: 'hint', text: `反映したコメント：${photo.corrections.join('／')}` }) : null,
+      h('label', { class: 'field' },
+        h('span', { text: '違うところがあれば、書いて推定し直せます' }),
+        h('input', { type: 'text', value: photo.fix, placeholder: '例：マヨネーズは入っていない', 'aria-label': '直したいところ', onInput: (e) => { photo.fix = e.target.value; } })),
+      h('div', { style: { marginTop: '10px' } },
+        h('button', { type: 'button', class: 'btn ghost small', disabled: photo.busy, text: photo.busy ? '推定し直しています…' : 'コメントで推定し直す', onClick: reEstimate })),
       h('div', { class: 'sheet-actions', style: { marginTop: '12px' } },
-        h('button', { type: 'button', class: 'btn ghost', text: 'やり直す', onClick: () => { photo.result = null; rerenderKeepScroll(); } }),
+        h('button', { type: 'button', class: 'btn ghost', disabled: photo.busy, text: 'やり直す', onClick: () => { photo.result = null; photo.corrections = []; photo.fix = ''; rerenderKeepScroll(); } }),
         h('button', {
           type: 'button',
           class: 'btn',
           style: domain('yellow'),
+          disabled: photo.busy,
           text: `${fmtNum(total)}g を記録する`,
           onClick: () => {
             const label = items.map((x) => x.name).slice(0, 3).join('、') + (items.length > 3 ? 'ほか' : '');
@@ -1704,10 +1711,10 @@ function photoBlock() {
 
 function resetPhoto() {
   if (photo.previewUrl) URL.revokeObjectURL(photo.previewUrl);
-  Object.assign(photo, { file: null, previewUrl: '', memo: '', busy: false, result: null, error: '' });
+  Object.assign(photo, { file: null, previewUrl: '', memo: '', busy: false, result: null, error: '', fix: '', corrections: [] });
 }
 
-async function runPhotoEstimate() {
+async function runPhotoEstimate(correction = '') {
   if (photo.busy) return;
   const memoText = photo.memo.trim();
   if (!photo.file && !memoText) {
@@ -1725,11 +1732,18 @@ async function runPhotoEstimate() {
       const data = await fileToJpegBase64(photo.file, 1024);
       content.push({ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data } });
     }
-    content.push({ type: 'text', text: `メモ: ${memoText || 'なし'}` });
+    // a correction reuses the same photo and memo, and adds the comments to the previous estimate
+    const corrections = correction ? [...photo.corrections, correction] : [];
+    const lines = [`メモ: ${memoText || 'なし'}`];
+    if (corrections.length && photo.result) {
+      lines.push(`前回の推定: ${photo.result.items.map((it) => `${it.name} たんぱく質${fmtNum(it.proteinG)}g・${Math.round(it.kcal)}kcal`).join('、')}`);
+      lines.push('修正コメント:', ...corrections.map((c) => `- ${c}`));
+    }
+    content.push({ type: 'text', text: lines.join('\n') });
     const text = await callClaude({
       model: state.settings.chatModel,
       maxTokens: 3000,
-      system: 'あなたは管理栄養士のアシスタントです。食事の写真やメモ（食べた物を文字で書いただけの場合もあります）から、料理・食品ごとのたんぱく質(g)とエネルギー(kcal)を推定します。商品名があれば、その商品の一般的な栄養成分表示の値を使います。量の指定がなければ日本の一般的な1人前を基準にし、見えない量は控えめに見積もります。出力はJSONだけにしてください。形式: {"items":[{"name":"料理名","proteinG":数値,"kcal":数値}],"note":"推定の前提を1文で"}',
+      system: 'あなたは管理栄養士のアシスタントです。食事の写真やメモ（食べた物を文字で書いただけの場合もあります）から、料理・食品ごとのたんぱく質(g)とエネルギー(kcal)を推定します。商品名があれば、その商品の一般的な栄養成分表示の値を使います。量の指定がなければ日本の一般的な1人前を基準にし、見えない量は控えめに見積もります。修正コメントがあれば、それを最優先して前回の推定を直します。出力はJSONだけにしてください。形式: {"items":[{"name":"料理名","proteinG":数値,"kcal":数値}],"note":"推定の前提を1文で"}',
       messages: [{ role: 'user', content }],
     });
     const json = extractJson(text);
@@ -1742,11 +1756,25 @@ async function runPhotoEstimate() {
         : '食べたものを読み取れませんでした。「りんご1個」のように、食べたものと量を書いてください。');
     }
     photo.result = { items, note: typeof json.note === 'string' ? json.note.slice(0, 160) : '', source: photo.file ? 'photo' : 'text' };
+    if (correction) {
+      photo.corrections = corrections;
+      photo.fix = '';
+    }
   } catch (e) {
     photo.error = e.message || '推定できませんでした。';
   }
   photo.busy = false;
   rerenderKeepScroll();
+}
+
+function reEstimate() {
+  const fix = photo.fix.trim();
+  if (!fix) {
+    photo.error = '直したいところを書いてください。';
+    rerenderKeepScroll();
+    return;
+  }
+  runPhotoEstimate(fix);
 }
 
 function fileToJpegBase64(file, maxSide) {
