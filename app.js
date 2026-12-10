@@ -2,7 +2,7 @@
 // All records stay in this device's storage. AI features call the Claude API
 // directly from the browser with the user's own key (stored only on this device).
 
-const APP_VERSION = '1.0.1';
+const APP_VERSION = '1.0.2';
 const STORAGE_KEY = 'kitae.v1';
 const API_URL = 'https://api.anthropic.com/v1/messages';
 
@@ -158,8 +158,8 @@ function defaultState() {
       weightStepKg: 2.5,
       habits: ['ビタパワー', 'クレアチン', '水分補給'],
       apiKey: '',
-      chatModel: 'claude-sonnet-5-5',
-      fastModel: 'claude-haiku-5-5',
+      chatModel: 'claude-opus-5-5',
+      fastModel: 'claude-opus-5-5',
     },
     templates: [
       {
@@ -1574,7 +1574,7 @@ async function runPhotoEstimate() {
     const data = await fileToJpegBase64(photo.file, 1024);
     const text = await callClaude({
       model: state.settings.chatModel,
-      maxTokens: 700,
+      maxTokens: 3000,
       system: 'あなたは管理栄養士のアシスタントです。食事の写真とメモから、料理ごとのたんぱく質(g)とエネルギー(kcal)を推定します。日本の家庭料理の一般的な量を基準にし、見えない量は控えめに見積もります。出力はJSONだけにしてください。形式: {"items":[{"name":"料理名","proteinG":数値,"kcal":数値}],"note":"推定の前提を1文で"}',
       messages: [{
         role: 'user',
@@ -1703,7 +1703,7 @@ async function sendCoach(question) {
     const history = buildHistory(state.chat, 16);
     const answer = await callClaude({
       model: state.settings.chatModel,
-      maxTokens: 900,
+      maxTokens: 4000,
       system: `あなたはこのユーザー専属のトレーニングコーチです。日本語で、やさしく、短めに答えます。数字は記録にもとづいて具体的に示し、記録にないことは推測だと伝えます。医学的な診断はしません。痛みやしびれ、体調不良の相談には、休むことと医療機関の受診をすすめます。\n\n# ユーザーの記録（今日は${fmtDateJp(dateKey())}）\n${buildContext()}`,
       messages: history,
     });
@@ -1755,7 +1755,7 @@ function buildContext() {
 async function aiParseWorkout(text) {
   const out = await callClaude({
     model: state.settings.fastModel,
-    maxTokens: 200,
+    maxTokens: 1500,
     system: '筋トレの記録文を読み取り、JSONだけを返します。形式: {"name":"種目名","weightKg":数値,"reps":数値,"sets":数値}。重さが無ければ0、回数が無ければ0、セット数が無ければ0。種目名が読み取れない時は {"name":""} を返します。',
     messages: [{ role: 'user', content: text }],
   });
@@ -1809,7 +1809,10 @@ async function callClaude({ model, system, messages, maxTokens }) {
     if (res.status === 404 || /model/i.test(msg)) throw new Error(`モデル「${model}」が使えません。設定でモデル名を確認してください。`);
     throw new Error(`Claudeからエラーが返りました（${res.status}）。${msg}`);
   }
-  return (data.content || []).filter((b) => b.type === 'text').map((b) => b.text).join('\n').trim();
+  const text = (data.content || []).filter((b) => b.type === 'text').map((b) => b.text).join('\n').trim();
+  // thinking counts toward max_tokens, so a long think can end before any text
+  if (!text && data.stop_reason === 'max_tokens') throw new Error('返事を作る途中で上限に達しました。もう一度試してください。');
+  return text;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1992,6 +1995,16 @@ function importData() {
 /* ------------------------------------------------------------------ */
 const SCREENS = { home: homeScreen, lift: liftScreen, run: runScreen, food: foodScreen, coach: coachScreen };
 
+// 1.0.2: both AI tasks run on Opus; move the old defaults over once
+function migrateSettings() {
+  const s = state.settings;
+  if (s.opusMigrated) return;
+  if (s.chatModel === 'claude-sonnet-5-5') s.chatModel = 'claude-opus-5-5';
+  if (s.fastModel === 'claude-haiku-5-5') s.fastModel = 'claude-opus-5-5';
+  s.opusMigrated = true;
+  save();
+}
+
 function restoreActiveRun() {
   const r = state.activeRun;
   if (!r) return;
@@ -2095,6 +2108,7 @@ function showUpdatedNotice() {
   toast(`新しいバージョン（${APP_VERSION}）にしました`);
 }
 
+migrateSettings();
 restoreActiveRun();
 // reopen straight into a run or workout that is still in progress
 if (state.activeRun) currentTab = 'run';
