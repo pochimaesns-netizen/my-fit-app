@@ -256,6 +256,17 @@ button { cursor: pointer; touch-action: manipulation; -webkit-user-select: none;
 .notch.on { background: var(--yellow); }
 .notch.half { background: linear-gradient(90deg, var(--yellow) 50%, var(--ink-3) 50%); }
 
+/* ---------- water ---------- */
+.water-top { display: flex; gap: 18px; align-items: center; }
+.bottle { width: 40px; height: 96px; flex: none; }
+.bottle .shell { fill: var(--ink-2); }
+.bottle .level { fill: var(--blue); }
+.bottle .edge { fill: none; stroke: var(--chalk-dim); stroke-width: 1.5; }
+.bottle .cap { fill: var(--chalk-dim); }
+.water .notch.on { background: var(--blue); }
+.water .notch.half { background: linear-gradient(90deg, var(--blue) 50%, var(--ink-3) 50%); }
+.water .level-label { margin: 16px 0 8px; font-size: var(--s-14); color: var(--chalk-dim); }
+
 /* ---------- chips ---------- */
 .chips { display: flex; flex-wrap: wrap; gap: 8px; }
 .chip {
@@ -486,7 +497,7 @@ input::placeholder, textarea::placeholder { color: #80868f; }
   justify-content: space-between;
   gap: 12px;
 }
-.toast button { border: 0; background: var(--ink); color: var(--chalk); border-radius: 999px; padding: 6px 12px; font-weight: 700; }
+.toast button { border: 0; background: var(--ink); color: var(--chalk); border-radius: 999px; padding: 6px 12px; font-weight: 700; white-space: nowrap; flex: none; }
 
 .notice {
   border-left: 3px solid var(--domain);

@@ -2,7 +2,7 @@
 // All records stay in this device's storage. AI features call the Claude API
 // directly from the browser with the user's own key (stored only on this device).
 
-const APP_VERSION = '1.0.3';
+const APP_VERSION = '1.0.4';
 const STORAGE_KEY = 'kitae.v1';
 const API_URL = 'https://api.anthropic.com/v1/messages';
 
@@ -153,6 +153,8 @@ function defaultState() {
     settings: {
       bodyWeightKg: 70,
       proteinTargetG: 110,
+      waterTargetMl: 1200,
+      waterTrainingMl: 2000,
       restSec: 180,
       autoRest: true,
       weightStepKg: 2.5,
@@ -187,6 +189,8 @@ function defaultState() {
       { label: '鶏むね150g', proteinG: 32 },
     ],
     habitLog: {},
+    // levelMl stays null until the first tap tells the app how full the bottle is
+    water: { bottleMl: 2000, levelMl: null, log: [] },
     chat: [],
   };
 }
@@ -200,6 +204,7 @@ function mergeState(base, raw) {
   }
   if (!Array.isArray(merged.settings.habits)) merged.settings.habits = base.settings.habits;
   if (!merged.habitLog || typeof merged.habitLog !== 'object') merged.habitLog = {};
+  if (!merged.water || typeof merged.water !== 'object' || !Array.isArray(merged.water.log)) merged.water = base.water;
   return merged;
 }
 
@@ -234,6 +239,9 @@ function save() {
 const proteinOn = (key) => state.foods.filter((f) => f.date === key).reduce((sum, f) => sum + (Number(f.proteinG) || 0), 0);
 const workoutsOn = (key) => state.workouts.filter((w) => w.date === key);
 const runsOn = (key) => state.runs.filter((r) => r.date === key);
+const waterOn = (key) => state.water.log.filter((w) => w.date === key).reduce((sum, w) => sum + (Number(w.ml) || 0), 0);
+const trainedOn = (key) => workoutsOn(key).length > 0 || runsOn(key).length > 0 || (key === dateKey() && Boolean(state.session || state.activeRun));
+const waterTargetOn = (key) => (trainedOn(key) ? Number(state.settings.waterTrainingMl) || 2000 : Number(state.settings.waterTargetMl) || 1200);
 
 function previousSetsFor(name) {
   for (const w of state.workouts) {
@@ -471,6 +479,136 @@ function quickFoodChips() {
     }, h('span', { text: q.label }), h('b', { text: `+${fmtNum(q.proteinG)}g` }))));
 }
 
+/* water: tap how much is left in the bottle, the app works out what was drunk */
+const BOTTLE_LEVELS = [
+  { label: '満タン', frac: 1 },
+  { label: '3/4', frac: 0.75 },
+  { label: '半分', frac: 0.5 },
+  { label: '1/4', frac: 0.25 },
+  { label: '空', frac: 0 },
+];
+const WATER_EXTRAS_ML = [200, 500];
+const WATER_HABIT = '水分補給';
+
+// liters with up to two decimals: 1250 -> "1.25", 1200 -> "1.2"
+const fmtL = (ml) => String(Math.round(ml / 10) / 100);
+
+function waterBlock(key) {
+  const total = waterOn(key);
+  const target = waterTargetOn(key);
+  const notchCount = clamp(Math.round(target / 250), 4, 16);
+  const per = target / notchCount;
+  const notches = h('div', { class: 'notches', style: { gridTemplateColumns: `repeat(${notchCount}, 1fr)` }, role: 'img', 'aria-label': `目安${fmtL(target)}Lのうち${fmtL(total)}L` });
+  for (let i = 0; i < notchCount; i += 1) {
+    const filled = total - i * per;
+    notches.append(h('i', { class: filled >= per ? 'notch on' : filled >= per / 2 ? 'notch half' : 'notch' }));
+  }
+  const left = Math.max(0, target - total);
+  const w = state.water;
+  const current = w.levelMl == null ? null : w.levelMl / w.bottleMl;
+  const isCurrent = (frac) => current != null && Math.abs(current - frac) < 0.01;
+  return h('div', { class: 'water' },
+    h('div', { class: 'water-top' },
+      bottleSvg(current ?? 0),
+      h('div', { class: 'grow' },
+        h('div', { class: 'protein-figure' },
+          h('span', { class: 'big', text: fmtL(total) }),
+          h('span', { class: 'of', text: `/ ${fmtL(target)} L` })),
+        notches,
+        h('p', { class: 'hint', text: left > 0 ? `あと${fmtL(left)}Lで目安です` : '今日の目安に届きました' }))),
+    h('p', { class: 'level-label', text: current == null ? 'まず今のボトルの残りをタップしてください' : `ボトル（${fmtL(w.bottleMl)}L）の残りをタップ` }),
+    h('div', { class: 'chips' }, BOTTLE_LEVELS.map((lv) => h('button', {
+      type: 'button',
+      class: isCurrent(lv.frac) ? 'chip on' : 'chip',
+      'aria-pressed': isCurrent(lv.frac) ? 'true' : 'false',
+      text: lv.label,
+      onClick: () => setBottleLevel(lv),
+    }))),
+    h('div', { class: 'chips', style: { marginTop: '8px' } }, WATER_EXTRAS_ML.map((ml) => h('button', {
+      type: 'button',
+      class: 'chip',
+      text: `+${ml}mL`,
+      onClick: () => addWater(ml),
+    }))),
+    h('p', { class: 'hint', text: 'ボトル以外で飲んだ分は「+200mL」（コップ1杯）や「+500mL」で足せます。新しいボトルを開けたら「満タン」を押してください。' }));
+}
+
+let bottleClipSeq = 0;
+function bottleSvg(frac) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const make = (tag, attrs) => {
+    const el = document.createElementNS(ns, tag);
+    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
+    return el;
+  };
+  const shape = 'M15 10 H25 V20 C25 24 34 26 34 32 V88 Q34 94 28 94 H12 Q6 94 6 88 V32 C6 26 15 24 15 20 Z';
+  bottleClipSeq += 1;
+  const clipId = `bottle-clip-${bottleClipSeq}`;
+  const svg = make('svg', { viewBox: '0 0 40 96', class: 'bottle', 'aria-hidden': 'true' });
+  const defs = make('defs', {});
+  const clip = make('clipPath', { id: clipId });
+  clip.append(make('path', { d: shape }));
+  defs.append(clip);
+  const top = 22;
+  const bottom = 94;
+  const y = bottom - clamp(frac, 0, 1) * (bottom - top);
+  svg.append(defs,
+    make('path', { d: shape, class: 'shell' }),
+    make('rect', { x: 0, y: y.toFixed(1), width: 40, height: (bottom - y).toFixed(1), class: 'level', 'clip-path': `url(#${clipId})` }),
+    make('path', { d: shape, class: 'edge' }),
+    make('rect', { x: 14, y: 2, width: 12, height: 8, rx: 2, class: 'cap' }));
+  return svg;
+}
+
+function setBottleLevel(lv) {
+  const w = state.water;
+  const before = w.levelMl;
+  const after = Math.round(w.bottleMl * lv.frac);
+  if (before == null || after > before) {
+    // first tap, a refill or a new bottle: nothing was drunk
+    w.levelMl = after;
+    save();
+    render();
+    const message = before == null ? `ボトルの残りを${lv.label}にしました。ここから減った分を記録します` : lv.frac === 1 ? '新しいボトルにしました' : `ボトルの残りを${lv.label}にしました`;
+    toast(message, { action: '取り消す', onAction: () => { state.water.levelMl = before; save(); render(); } });
+    return;
+  }
+  if (after === before) return;
+  addWater(before - after, after);
+}
+
+function addWater(ml, levelAfter = null) {
+  const key = dateKey();
+  const w = state.water;
+  const levelBefore = w.levelMl;
+  const entry = { id: uid(), date: key, at: Date.now(), ml };
+  w.log.unshift(entry);
+  if (levelAfter != null) w.levelMl = levelAfter;
+  const checked = autoCheckWaterHabit(key);
+  save();
+  render();
+  toast(`水 ${ml}mL を記録しました${checked ? '（水分補給にチェック）' : ''}`, {
+    action: '取り消す',
+    onAction: () => {
+      state.water.log = state.water.log.filter((x) => x.id !== entry.id);
+      state.water.levelMl = levelBefore;
+      if (checked) state.habitLog[key] = { ...(state.habitLog[key] || {}), [WATER_HABIT]: false };
+      save();
+      render();
+    },
+  });
+}
+
+// reaching the day's water goal also ticks the "水分補給" check, if there is one
+function autoCheckWaterHabit(key) {
+  if (!state.settings.habits.includes(WATER_HABIT)) return false;
+  if (waterOn(key) < waterTargetOn(key)) return false;
+  const log = state.habitLog[key] || {};
+  if (log[WATER_HABIT]) return false;
+  state.habitLog[key] = { ...log, [WATER_HABIT]: true };
+  return true;
+}
+
 /* the plate dial: a bumper plate drawn in SVG; the ring shows progress */
 function plateDial({ color, big, small, progress = 0, onClick, label, spin, word }) {
   const ns = 'http://www.w3.org/2000/svg';
@@ -546,6 +684,9 @@ function homeScreen() {
 
   // protein
   frag.append(h('div', { style: domain('yellow') }, section('たんぱく質', null, proteinBlock(today), quickFoodChips())));
+
+  // water
+  frag.append(h('div', { style: domain('blue') }, section('水', trainedOn(today) ? '運動した日の目安' : 'ふだんの目安', waterBlock(today))));
 
   // habits
   const log = state.habitLog[today] || {};
@@ -1746,6 +1887,7 @@ function buildContext() {
   lines.push(`- 体重: 約${fmtNum(s.bodyWeightKg)}kg、たんぱく質の目標: 1日${fmtNum(s.proteinTargetG)}g`);
   lines.push(`- 登録メニュー: ${state.templates.map((t) => `${t.name}（${t.exercises.map((e) => `${e.name} ${fmtNum(e.weightKg)}kg×${e.reps}回×${e.sets}セット`).join('、') || '種目なし'}）`).join(' / ')}`);
   lines.push(`- 毎日のチェック項目: ${s.habits.join('、') || 'なし'}`);
+  lines.push(`- 水の目安: ふだん${fmtL(s.waterTargetMl)}L、運動した日${fmtL(s.waterTrainingMl)}L`);
   lines.push('- 直近7日間:');
   for (const key of lastDays(7)) {
     const parts = [];
@@ -1755,6 +1897,8 @@ function buildContext() {
     if (rs.length) parts.push(`ラン ${rs.map((r) => `${fmtKm(r.distanceM)}km ${fmtDuration(r.durationSec)}`).join('、')}`);
     const p = proteinOn(key);
     if (p) parts.push(`たんぱく質 ${fmtNum(p)}g`);
+    const wml = waterOn(key);
+    if (wml) parts.push(`水 ${fmtL(wml)}L`);
     const hl = state.habitLog[key];
     const doneHabits = hl ? Object.keys(hl).filter((k) => hl[k]) : [];
     if (doneHabits.length) parts.push(`チェック済み ${doneHabits.join('、')}`);
@@ -1834,6 +1978,8 @@ function openSettings() {
   openSheet((sheet, close) => {
     const weight = h('input', { type: 'number', inputmode: 'decimal', step: '0.1', value: s.bodyWeightKg });
     const target = h('input', { type: 'number', inputmode: 'numeric', step: '1', value: s.proteinTargetG });
+    const waterBase = h('input', { type: 'number', inputmode: 'numeric', step: '100', min: '200', value: s.waterTargetMl });
+    const waterTraining = h('input', { type: 'number', inputmode: 'numeric', step: '100', min: '200', value: s.waterTrainingMl });
     const restInput = h('input', { type: 'number', inputmode: 'numeric', step: '15', min: '15', value: s.restSec });
     const stepInput = h('input', { type: 'number', inputmode: 'decimal', step: '0.5', min: '0.5', value: s.weightStepKg });
     const autoRest = h('input', { type: 'checkbox', checked: s.autoRest, style: { width: '22px', height: '22px', accentColor: 'var(--red)' } });
@@ -1854,6 +2000,9 @@ function openSettings() {
         text: '体重×1.6で目標を計算する',
         onClick: () => { target.value = Math.round((parseFloat(weight.value) || 0) * 1.6); },
       }),
+      h('div', { class: 'field-row' },
+        h('label', { class: 'field' }, h('span', { text: '水・ふだん（mL）' }), waterBase),
+        h('label', { class: 'field' }, h('span', { text: '水・運動した日（mL）' }), waterTraining)),
       h('div', { class: 'field-row' },
         h('label', { class: 'field' }, h('span', { text: '休憩タイマー（秒）' }), restInput),
         h('label', { class: 'field' }, h('span', { text: '重さの刻み（kg）' }), stepInput)),
@@ -1894,6 +2043,8 @@ function openSettings() {
           onClick: () => {
             s.bodyWeightKg = clamp(parseFloat(weight.value) || s.bodyWeightKg, 20, 300);
             s.proteinTargetG = clamp(parseFloat(target.value) || s.proteinTargetG, 10, 400);
+            s.waterTargetMl = clamp(parseInt(waterBase.value, 10) || s.waterTargetMl, 200, 6000);
+            s.waterTrainingMl = clamp(parseInt(waterTraining.value, 10) || s.waterTrainingMl, 200, 6000);
             s.restSec = clamp(parseInt(restInput.value, 10) || s.restSec, 15, 900);
             s.weightStepKg = clamp(parseFloat(stepInput.value) || s.weightStepKg, 0.25, 20);
             s.autoRest = autoRest.checked;
