@@ -2,7 +2,7 @@
 // All records stay in this device's storage. AI features call the Claude API
 // directly from the browser with the user's own key (stored only on this device).
 
-const APP_VERSION = '1.0.0';
+const APP_VERSION = '1.0.1';
 const STORAGE_KEY = 'kitae.v1';
 const API_URL = 'https://api.anthropic.com/v1/messages';
 
@@ -2010,6 +2010,7 @@ document.addEventListener('visibilitychange', () => {
     return;
   }
   refreshWake();
+  checkForUpdate();
   if (state.activeRun?.status === 'running' && runEngine.watchId != null) {
     // restart the GPS watch after returning to the app; the gap is bridged in a straight line
     const keep = runEngine.lastFix;
@@ -2022,20 +2023,29 @@ document.addEventListener('visibilitychange', () => {
 window.addEventListener('pagehide', saveNow);
 document.addEventListener('pointerdown', unlockAudio, { once: true });
 
+let swReg = null;
+let lastUpdateCheck = 0;
+
 function registerServiceWorker() {
   if (!('serviceWorker' in navigator) || location.protocol === 'file:') return;
   navigator.serviceWorker.register('./sw.js').then((reg) => {
+    swReg = reg;
+    if (reg.waiting && navigator.serviceWorker.controller) offerUpdate(reg.waiting);
     reg.addEventListener('updatefound', () => {
       const worker = reg.installing;
       worker?.addEventListener('statechange', () => {
-        if (worker.state === 'installed' && navigator.serviceWorker.controller) {
-          toast('新しいバージョンがあります', { action: '更新する', sticky: true, onAction: () => worker.postMessage('skipWaiting') });
-        }
+        if (worker.state === 'installed' && navigator.serviceWorker.controller) offerUpdate(worker);
       });
     });
   }).catch(() => {});
+  // the first install only takes control of the page; later changes mean a new version
+  let hadController = Boolean(navigator.serviceWorker.controller);
   let reloading = false;
   navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!hadController) {
+      hadController = true;
+      return;
+    }
     if (reloading) return;
     reloading = true;
     saveNow();
@@ -2043,8 +2053,54 @@ function registerServiceWorker() {
   });
 }
 
+// switch to a new version right away when nothing is in progress
+function offerUpdate(worker) {
+  if (state.activeRun || rest.el || coach.busy || photo.busy) return; // try again the next time the app is opened
+  const typing = document.activeElement?.matches?.('input, textarea');
+  if (state.session || typing || layer.querySelector('.backdrop')) {
+    toast('新しいバージョンがあります', { action: '更新する', duration: 6000, onAction: () => applyUpdate(worker) });
+    return;
+  }
+  applyUpdate(worker);
+}
+
+function applyUpdate(worker) {
+  try {
+    sessionStorage.setItem('kitae.updated', '1');
+  } catch {
+    /* the notice after reloading is optional */
+  }
+  worker.postMessage('skipWaiting');
+}
+
+// look for a new version each time the app comes back to the screen
+function checkForUpdate() {
+  if (!swReg) return;
+  if (swReg.waiting && navigator.serviceWorker.controller) {
+    offerUpdate(swReg.waiting);
+    return;
+  }
+  if (Date.now() - lastUpdateCheck < 60000) return;
+  lastUpdateCheck = Date.now();
+  swReg.update().catch(() => {});
+}
+
+function showUpdatedNotice() {
+  try {
+    if (!sessionStorage.getItem('kitae.updated')) return;
+    sessionStorage.removeItem('kitae.updated');
+  } catch {
+    return;
+  }
+  toast(`新しいバージョン（${APP_VERSION}）にしました`);
+}
+
 restoreActiveRun();
+// reopen straight into a run or workout that is still in progress
+if (state.activeRun) currentTab = 'run';
+else if (state.session) currentTab = 'lift';
 render();
+showUpdatedNotice();
 registerServiceWorker();
 
 // exposed for automated checks only
