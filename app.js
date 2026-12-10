@@ -2,7 +2,7 @@
 // All records stay in this device's storage. AI features call the Claude API
 // directly from the browser with the user's own key (stored only on this device).
 
-const APP_VERSION = '1.0.2';
+const APP_VERSION = '1.0.3';
 const STORAGE_KEY = 'kitae.v1';
 const API_URL = 'https://api.anthropic.com/v1/messages';
 
@@ -1449,7 +1449,7 @@ function foodScreen() {
   frag.append(section('今日のたんぱく質', null, proteinBlock(today), quickFoodChips(),
     h('div', { style: { marginTop: '10px' } }, h('button', { type: 'button', class: 'link-btn', text: 'よく使う食品を編集', onClick: editQuickFoodsSheet }))));
 
-  frag.append(section('写真から推定', state.settings.apiKey ? null : 'APIキーが必要です', photoBlock()));
+  frag.append(section('写真・文字から推定', state.settings.apiKey ? null : 'APIキーが必要です', photoBlock()));
 
   // manual add
   const nameInput = h('input', { type: 'text', placeholder: '例：サラダチキン', 'aria-label': '食品名' });
@@ -1475,7 +1475,7 @@ function foodScreen() {
       ? h('div', { class: 'list' }, entries.map((f) => h('div', { class: 'row' },
         h('div', { class: 'grow' },
           h('div', { class: 'title', text: f.label }),
-          h('div', { class: 'desc', text: `${new Date(f.at).getHours()}:${pad2(new Date(f.at).getMinutes())}${f.kcal ? `、約${Math.round(f.kcal)}kcal` : ''}${f.source === 'photo' ? '、写真から推定' : ''}` })),
+          h('div', { class: 'desc', text: `${new Date(f.at).getHours()}:${pad2(new Date(f.at).getMinutes())}${f.kcal ? `、約${Math.round(f.kcal)}kcal` : ''}${f.source === 'photo' ? '、写真から推定' : f.source === 'text' ? '、文字から推定' : ''}` })),
         h('span', { class: 'figure', text: `${fmtNum(f.proteinG)}g` }),
         h('button', {
           type: 'button',
@@ -1522,14 +1522,14 @@ function photoBlock() {
     photo.error = '';
     rerenderKeepScroll();
   });
-  const memo = h('input', { type: 'text', value: photo.memo, placeholder: 'メモ（例：ご飯2杯、牛肉多め）', 'aria-label': 'メモ', onInput: (e) => { photo.memo = e.target.value; } });
+  const memo = h('input', { type: 'text', value: photo.memo, placeholder: '例：りんご1個、白モンスター1本', 'aria-label': '食べたもの', onInput: (e) => { photo.memo = e.target.value; } });
   wrap.append(
     h('div', { class: 'photo-pick' },
       h('button', { type: 'button', class: 'btn quiet', onClick: () => fileInput.click() }, icon('camera'), photo.file ? '写真を変える' : '写真を撮る・選ぶ'),
       photo.previewUrl ? h('img', { src: photo.previewUrl, alt: '選んだ食事の写真', style: { width: '64px', height: '64px', objectFit: 'cover', borderRadius: '12px' } }) : null),
     fileInput,
-    h('label', { class: 'field' }, h('span', { text: 'メモを添えると精度が上がります' }), memo));
-  if (photo.file && !photo.result) {
+    h('label', { class: 'field' }, h('span', { text: '食べたもの・メモ（写真なしでも推定できます）' }), memo));
+  if (!photo.result) {
     wrap.append(h('div', { style: { marginTop: '12px' } },
       h('button', { type: 'button', class: 'btn', style: domain('yellow'), disabled: photo.busy, text: photo.busy ? '推定しています…' : '推定する', onClick: runPhotoEstimate })));
   }
@@ -1552,8 +1552,9 @@ function photoBlock() {
           text: `${fmtNum(total)}g を記録する`,
           onClick: () => {
             const label = items.map((x) => x.name).slice(0, 3).join('、') + (items.length > 3 ? 'ほか' : '');
+            const source = photo.result.source;
             resetPhoto();
-            addFood({ label: label || '食事', proteinG: Math.round(total * 10) / 10, kcal: kcal || null, source: 'photo' });
+            addFood({ label: label || '食事', proteinG: Math.round(total * 10) / 10, kcal: kcal || null, source });
           },
         }))));
   }
@@ -1566,30 +1567,40 @@ function resetPhoto() {
 }
 
 async function runPhotoEstimate() {
-  if (!photo.file || photo.busy) return;
+  if (photo.busy) return;
+  const memoText = photo.memo.trim();
+  if (!photo.file && !memoText) {
+    photo.error = '写真を撮るか、食べたものを書いてください。';
+    rerenderKeepScroll();
+    return;
+  }
   photo.busy = true;
   photo.error = '';
   rerenderKeepScroll();
   try {
-    const data = await fileToJpegBase64(photo.file, 1024);
+    // text alone is enough: "りんご1個" works without a photo
+    const content = [];
+    if (photo.file) {
+      const data = await fileToJpegBase64(photo.file, 1024);
+      content.push({ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data } });
+    }
+    content.push({ type: 'text', text: `メモ: ${memoText || 'なし'}` });
     const text = await callClaude({
       model: state.settings.chatModel,
       maxTokens: 3000,
-      system: 'あなたは管理栄養士のアシスタントです。食事の写真とメモから、料理ごとのたんぱく質(g)とエネルギー(kcal)を推定します。日本の家庭料理の一般的な量を基準にし、見えない量は控えめに見積もります。出力はJSONだけにしてください。形式: {"items":[{"name":"料理名","proteinG":数値,"kcal":数値}],"note":"推定の前提を1文で"}',
-      messages: [{
-        role: 'user',
-        content: [
-          { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data } },
-          { type: 'text', text: `メモ: ${photo.memo.trim() || 'なし'}` },
-        ],
-      }],
+      system: 'あなたは管理栄養士のアシスタントです。食事の写真やメモ（食べた物を文字で書いただけの場合もあります）から、料理・食品ごとのたんぱく質(g)とエネルギー(kcal)を推定します。商品名があれば、その商品の一般的な栄養成分表示の値を使います。量の指定がなければ日本の一般的な1人前を基準にし、見えない量は控えめに見積もります。出力はJSONだけにしてください。形式: {"items":[{"name":"料理名","proteinG":数値,"kcal":数値}],"note":"推定の前提を1文で"}',
+      messages: [{ role: 'user', content }],
     });
     const json = extractJson(text);
     const items = Array.isArray(json?.items)
       ? json.items.filter((x) => x && x.name).map((x) => ({ name: String(x.name).slice(0, 40), proteinG: Math.max(0, Number(x.proteinG) || 0), kcal: Math.max(0, Number(x.kcal) || 0) }))
       : [];
-    if (!items.length) throw new Error('写真から料理を読み取れませんでした。明るい場所で、料理全体が入るように撮り直してください。');
-    photo.result = { items, note: typeof json.note === 'string' ? json.note.slice(0, 160) : '' };
+    if (!items.length) {
+      throw new Error(photo.file
+        ? '写真から料理を読み取れませんでした。明るい場所で、料理全体が入るように撮り直してください。'
+        : '食べたものを読み取れませんでした。「りんご1個」のように、食べたものと量を書いてください。');
+    }
+    photo.result = { items, note: typeof json.note === 'string' ? json.note.slice(0, 160) : '', source: photo.file ? 'photo' : 'text' };
   } catch (e) {
     photo.error = e.message || '推定できませんでした。';
   }
