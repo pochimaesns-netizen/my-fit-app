@@ -2,7 +2,7 @@
 // All records stay in this device's storage. AI features call the Claude API
 // directly from the browser with the user's own key (stored only on this device).
 
-const APP_VERSION = '1.0.5';
+const APP_VERSION = '1.0.6';
 const STORAGE_KEY = 'kitae.v1';
 const API_URL = 'https://api.anthropic.com/v1/messages';
 
@@ -243,17 +243,28 @@ const waterOn = (key) => state.water.log.filter((w) => w.date === key).reduce((s
 const trainedOn = (key) => workoutsOn(key).length > 0 || runsOn(key).length > 0 || (key === dateKey() && Boolean(state.session || state.activeRun));
 const waterTargetOn = (key) => (trainedOn(key) ? Number(state.settings.waterTrainingMl) || 2000 : Number(state.settings.waterTargetMl) || 1200);
 
+// body-weight exercises: the weight of a set is what is added (a belt) or, below zero, assistance
+const BODYWEIGHT_NAME = /懸垂|チンニング|チンアップ|プルアップ|腕立て|プッシュアップ|ディップス|腹筋|クランチ|レッグレイズ|バーピー|自重/;
+const isBodyweightName = (name) => BODYWEIGHT_NAME.test(name);
+const isBw = (ex) => ex.bodyweight ?? isBodyweightName(ex.name);
+const fmtAdded = (kg) => (kg ? `${kg > 0 ? '+' : '−'}${fmtNum(Math.abs(kg))}kg` : '');
+
 function previousSetsFor(name) {
   for (const w of state.workouts) {
     const ex = w.exercises.find((e) => e.name === name);
-    if (ex && ex.sets.length) return { date: w.date, sets: ex.sets };
+    if (ex && ex.sets.length) return { date: w.date, sets: ex.sets, bodyweight: ex.bodyweight === true, bodyWeightKg: ex.bodyWeightKg };
   }
   return null;
 }
 
-function setsSummary(sets) {
+function setsSummary(sets, ex) {
   if (!sets.length) return '';
   const sameWeight = sets.every((s) => s.weightKg === sets[0].weightKg);
+  if (ex?.bodyweight === true) {
+    const base = `自重${ex.bodyWeightKg ? `${fmtNum(ex.bodyWeightKg)}kg` : ''}`;
+    if (sameWeight) return `${base}${fmtAdded(sets[0].weightKg)} ${sets.map((s) => `${s.reps}回`).join(', ')}`;
+    return `${base} ${sets.map((s) => `${fmtAdded(s.weightKg) || '±0kg'} ${s.reps}回`).join(', ')}`;
+  }
   if (sameWeight) return `${fmtNum(sets[0].weightKg)}kg ${sets.map((s) => `${s.reps}回`).join(', ')}`;
   return sets.map((s) => `${fmtNum(s.weightKg)}kg ${s.reps}回`).join(', ');
 }
@@ -807,8 +818,9 @@ function startSession(template) {
   render();
 }
 
-function buildExercise(name, setCount, weightKg, reps) {
+function buildExercise(name, setCount, weightKg, reps, bodyweight) {
   const prev = previousSetsFor(name);
+  const bw = bodyweight ?? (prev ? prev.bodyweight : isBodyweightName(name));
   const count = Math.max(1, Number(setCount) || (prev ? prev.sets.length : 3));
   const sets = Array.from({ length: count }, (_, i) => {
     const p = prev?.sets[i] || prev?.sets[prev.sets.length - 1];
@@ -818,7 +830,7 @@ function buildExercise(name, setCount, weightKg, reps) {
       done: false,
     };
   });
-  return { name, sets };
+  return { name, sets, bodyweight: bw };
 }
 
 function sessionScreen() {
@@ -834,19 +846,27 @@ function sessionScreen() {
         type: 'button',
         class: 'link-btn',
         text: `休憩タイマー ${fmtClock(state.settings.restSec)}`,
-        onClick: () => { unlockAudio(); startRestTimer(state.settings.restSec, '休憩'); },
+        onClick: () => { unlockAudio(); startRestTimer(state.settings.restSec, '休憩', { compact: true }); },
       }))));
 
   const step = Number(state.settings.weightStepKg) || 2.5;
+  const bodyWeight = Number(state.settings.bodyWeightKg) || 0;
   s.exercises.forEach((ex, ei) => {
     const prev = previousSetsFor(ex.name);
+    const bw = isBw(ex);
     const block = h('div', { class: 'exercise' },
-      h('div', { class: 'exercise-head' }, h('h3', { text: ex.name })),
-      h('p', { class: 'prev', text: prev ? `前回 ${fmtDateJp(prev.date)}：${setsSummary(prev.sets)}` : '初めての種目です' }));
+      h('div', { class: 'exercise-head' },
+        h('h3', { text: ex.name }),
+        bw ? h('button', { type: 'button', class: 'link-btn', text: `体重 ${fmtNum(bodyWeight)}kg`, onClick: editBodyWeightSheet }) : null),
+      h('p', { class: 'prev', text: prev ? `前回 ${fmtDateJp(prev.date)}：${setsSummary(prev.sets, prev)}` : '初めての種目です' }));
     ex.sets.forEach((set, si) => {
+      const minus = () => updateSet(ei, si, { weightKg: Math.max(bw ? -bodyWeight : 0, Math.round((set.weightKg - step) * 10) / 10) });
+      const plus = () => updateSet(ei, si, { weightKg: Math.round((set.weightKg + step) * 10) / 10 });
       block.append(h('div', { class: set.done ? 'set done' : 'set' },
         h('span', { class: 'idx', text: si + 1 }),
-        stepper(fmtNum(set.weightKg), 'kg', () => updateSet(ei, si, { weightKg: Math.max(0, Math.round((set.weightKg - step) * 10) / 10) }), () => updateSet(ei, si, { weightKg: Math.round((set.weightKg + step) * 10) / 10 }), `${ex.name} ${si + 1}セット目の重さ`),
+        bw
+          ? stepper(set.weightKg ? fmtAdded(set.weightKg).replace('kg', '') : '自重', set.weightKg ? 'kg' : '', minus, plus, `${ex.name} ${si + 1}セット目の加重`)
+          : stepper(fmtNum(set.weightKg), 'kg', minus, plus, `${ex.name} ${si + 1}セット目の重さ`),
         stepper(String(set.reps), '回', () => updateSet(ei, si, { reps: Math.max(0, set.reps - 1) }), () => updateSet(ei, si, { reps: set.reps + 1 }), `${ex.name} ${si + 1}セット目の回数`),
         h('button', {
           type: 'button',
@@ -860,7 +880,8 @@ function sessionScreen() {
     block.append(h('div', { class: 'exercise-foot' },
       h('button', { type: 'button', class: 'link-btn', text: 'セットを追加', onClick: () => addSet(ei) }),
       ex.sets.length > 1 ? h('button', { type: 'button', class: 'link-btn', text: '最後のセットを消す', onClick: () => removeLastSet(ei) }) : null,
-      h('button', { type: 'button', class: 'link-btn', text: '種目を外す', onClick: () => removeExercise(ei) })));
+      h('button', { type: 'button', class: 'link-btn', text: '種目を外す', onClick: () => removeExercise(ei) }),
+      h('button', { type: 'button', class: 'link-btn', text: bw ? '重さで記録する' : '自重で記録する', onClick: () => toggleBodyweight(ei) })));
     frag.append(block);
   });
 
@@ -948,7 +969,7 @@ function toggleSet(ei, si, btn) {
     btn?.classList.add('pop');
     if (state.settings.autoRest) {
       const ex = state.session.exercises[ei];
-      startRestTimer(state.settings.restSec, `${ex.name} ${si + 1}セット目 完了`);
+      startRestTimer(state.settings.restSec, `${ex.name} ${si + 1}セット目 完了`, { compact: true });
     }
   }
 }
@@ -965,6 +986,50 @@ function removeLastSet(ei) {
   state.session.exercises[ei].sets.pop();
   save();
   rerenderKeepScroll();
+}
+
+function toggleBodyweight(ei) {
+  const ex = state.session.exercises[ei];
+  ex.bodyweight = !isBw(ex);
+  // the weight changes meaning (extra weight vs. the whole weight), so start again from zero
+  ex.sets.forEach((s) => { s.weightKg = 0; });
+  save();
+  rerenderKeepScroll();
+  toast(ex.bodyweight ? `${ex.name}を自重で記録します` : `${ex.name}を重さで記録します`);
+}
+
+function editBodyWeightSheet() {
+  openSheet((sheet, close) => {
+    const input = h('input', { type: 'number', inputmode: 'decimal', step: '0.1', value: state.settings.bodyWeightKg });
+    const err = h('p', { class: 'error-text', hidden: true });
+    sheet.append(
+      h('h2', { text: '体重を入れる' }),
+      h('p', { class: 'hint', text: '自重の種目は、この体重と回数で記録します。設定の体重も同じ値になります。' }),
+      h('label', { class: 'field' }, h('span', { text: '体重（kg）' }), input),
+      err,
+      h('div', { class: 'sheet-actions' },
+        h('button', { type: 'button', class: 'btn ghost', text: 'やめる', onClick: close }),
+        h('button', {
+          type: 'button',
+          class: 'btn',
+          style: domain('red'),
+          text: '保存する',
+          onClick: () => {
+            const kg = parseFloat(normalizeDigits(input.value));
+            if (!(kg >= 20 && kg <= 300)) {
+              err.textContent = '体重は20〜300kgの間で入れてください。';
+              err.hidden = false;
+              return;
+            }
+            state.settings.bodyWeightKg = Math.round(kg * 10) / 10;
+            save();
+            close();
+            rerenderKeepScroll();
+            toast('体重を保存しました');
+          },
+        })),
+    );
+  });
 }
 
 function removeExercise(ei) {
@@ -985,8 +1050,13 @@ function rerenderKeepScroll() {
 }
 
 function finishSession() {
+  const bodyWeight = Number(state.settings.bodyWeightKg) || 0;
   const exercises = state.session.exercises
-    .map((e) => ({ name: e.name, sets: e.sets.filter((x) => x.done).map(({ weightKg, reps }) => ({ weightKg, reps })) }))
+    .map((e) => {
+      const sets = e.sets.filter((x) => x.done).map(({ weightKg, reps }) => ({ weightKg, reps }));
+      // body weight is kept with the record, since it changes over time
+      return isBw(e) ? { name: e.name, bodyweight: true, bodyWeightKg: bodyWeight, sets } : { name: e.name, sets };
+    })
     .filter((e) => e.sets.length);
   if (!exercises.length) {
     toast('完了にしたセットがありません。各セットの右の丸を押してから保存してください。', { duration: 4500 });
@@ -1022,7 +1092,7 @@ function workoutDetailSheet(w) {
     sheet.append(
       h('h2', { text: `${fmtDateJp(w.date)} ${w.templateName}` }),
       h('div', { class: 'list', style: { marginTop: '10px' } }, w.exercises.map((e) => h('div', { class: 'row' },
-        h('div', { class: 'grow' }, h('div', { class: 'title', text: e.name }), h('div', { class: 'desc', text: setsSummary(e.sets) })),
+        h('div', { class: 'grow' }, h('div', { class: 'title', text: e.name }), h('div', { class: 'desc', text: setsSummary(e.sets, e) })),
         h('span', { class: 'figure', text: `${e.sets.length}セット` })))),
       h('div', { class: 'sheet-actions' },
         h('button', {
@@ -1127,34 +1197,69 @@ function editTemplateSheet(template) {
 /* ------------------------------------------------------------------ */
 /* REST TIMER                                                          */
 /* ------------------------------------------------------------------ */
-const rest = { endAt: 0, totalMs: 0, intervalId: 0, el: null, dial: null, finished: false, captionEl: null, btns: null };
+const rest = { endAt: 0, totalMs: 0, intervalId: 0, closeId: 0, el: null, dial: null, timeEl: null, ring: null, finished: false, caption: '', compact: false };
 
-function startRestTimer(sec, caption) {
+// compact: a small bar above the tabs, so the rest of the app can be used while it counts down
+function startRestTimer(sec, caption, opts = {}) {
   stopRestTimer();
   rest.totalMs = sec * 1000;
   rest.endAt = Date.now() + rest.totalMs;
   rest.finished = false;
-  rest.dial = plateDial({ color: 'var(--red)', big: fmtClock(sec), small: '休憩', progress: 1, spin: true });
-  rest.captionEl = h('p', { class: 'caption', text: caption || '' });
-  rest.btns = h('div', { class: 'row-btns' });
-  drawRestButtons();
-  rest.el = h('div', { class: 'timer-layer', role: 'dialog', 'aria-label': '休憩タイマー' },
-    rest.dial.el, rest.captionEl, rest.btns);
-  layer.append(rest.el);
+  rest.caption = caption || '';
+  rest.compact = Boolean(opts.compact);
+  drawRest(true);
   acquireWake();
   rest.intervalId = setInterval(tickRest, 250);
   tickRest();
 }
 
-function drawRestButtons() {
-  if (rest.finished) {
-    rest.btns.replaceChildren(h('button', { type: 'button', class: 'btn', style: domain('red'), text: '閉じる', onClick: stopRestTimer }));
+function drawRest(first = false) {
+  rest.el?.remove();
+  rest.dial = null;
+  rest.timeEl = null;
+  rest.ring = null;
+  const remainingSec = rest.finished ? 0 : Math.max(0, (rest.endAt - Date.now()) / 1000);
+  const progress = rest.finished ? 0 : clamp((rest.endAt - Date.now()) / rest.totalMs, 0, 1);
+  const closeBtn = () => h('button', { type: 'button', class: rest.compact ? 'btn small' : 'btn', style: domain('red'), text: '閉じる', onClick: stopRestTimer });
+  const plusBtn = () => h('button', { type: 'button', class: rest.compact ? 'btn ghost small' : 'btn ghost', text: '+30秒', onClick: () => { rest.endAt += 30000; rest.totalMs += 30000; tickRest(); } });
+  const skipBtn = () => h('button', { type: 'button', class: rest.compact ? 'btn small' : 'btn', style: domain('red'), text: 'スキップ', onClick: stopRestTimer });
+  if (rest.compact) {
+    rest.ring = miniRing(progress);
+    rest.timeEl = h('span', { class: 'mini-time', text: fmtClock(remainingSec) });
+    rest.el = h('div', { class: rest.finished ? 'mini-timer done' : 'mini-timer', role: 'status' },
+      h('button', { type: 'button', class: 'mini-main', 'aria-label': '休憩タイマーを大きく表示', onClick: () => { rest.compact = false; drawRest(); } },
+        rest.ring.el,
+        h('span', { class: 'mini-text' }, rest.timeEl, h('small', { text: rest.finished ? '休憩おわり' : rest.caption || '休憩' }))),
+      h('div', { class: 'mini-actions' }, ...(rest.finished ? [closeBtn()] : [plusBtn(), skipBtn()])));
   } else {
-    rest.btns.replaceChildren(
-      h('button', { type: 'button', class: 'btn ghost', text: '−30秒', onClick: () => { rest.endAt -= 30000; tickRest(); } }),
-      h('button', { type: 'button', class: 'btn ghost', text: '+30秒', onClick: () => { rest.endAt += 30000; rest.totalMs += 30000; tickRest(); } }),
-      h('button', { type: 'button', class: 'btn', style: domain('red'), text: 'スキップ', onClick: stopRestTimer }));
+    rest.dial = plateDial({ color: 'var(--red)', big: fmtClock(remainingSec), small: rest.finished ? '次のセットへ' : '休憩', progress, spin: first });
+    rest.el = h('div', { class: 'timer-layer', role: 'dialog', 'aria-label': '休憩タイマー' },
+      rest.dial.el,
+      h('p', { class: 'caption', text: rest.finished ? '休憩おわり' : rest.caption }),
+      h('div', { class: 'row-btns' }, ...(rest.finished
+        ? [closeBtn()]
+        : [h('button', { type: 'button', class: 'btn ghost', text: '−30秒', onClick: () => { rest.endAt -= 30000; tickRest(); } }), plusBtn(), skipBtn()])),
+      rest.finished ? null : h('button', { type: 'button', class: 'link-btn', text: '小さくする（タイマーは続きます）', onClick: () => { rest.compact = true; drawRest(); } }));
   }
+  document.body.classList.toggle('has-timer', rest.compact);
+  layer.append(rest.el);
+}
+
+function miniRing(progress) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const make = (tag, attrs) => {
+    const el = document.createElementNS(ns, tag);
+    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
+    return el;
+  };
+  const r = 15;
+  const circ = 2 * Math.PI * r;
+  const svg = make('svg', { viewBox: '0 0 40 40', class: 'mini-ring', 'aria-hidden': 'true' });
+  const bar = make('circle', { cx: 20, cy: 20, r, class: 'mini-bar', 'stroke-dasharray': circ.toFixed(2), transform: 'rotate(-90 20 20)' });
+  svg.append(make('circle', { cx: 20, cy: 20, r: 19, class: 'mini-plate' }), make('circle', { cx: 20, cy: 20, r, class: 'mini-track' }), bar);
+  const set = (p) => bar.setAttribute('stroke-dashoffset', (circ * (1 - clamp(p, 0, 1))).toFixed(2));
+  set(progress);
+  return { el: svg, set };
 }
 
 function tickRest() {
@@ -1163,23 +1268,31 @@ function tickRest() {
   if (remaining <= 0) {
     if (!rest.finished) {
       rest.finished = true;
-      rest.dial.bigEl.textContent = '0:00';
-      rest.dial.smallEl.textContent = '次のセットへ';
-      rest.dial.setProgress(0);
-      rest.captionEl.textContent = '休憩おわり';
-      drawRestButtons();
+      clearInterval(rest.intervalId);
+      drawRest();
       beep();
       notify('休憩おわり', '次のセットを始めましょう');
-      clearInterval(rest.intervalId);
+      // a finished small bar goes away by itself after a minute
+      if (rest.compact) rest.closeId = setTimeout(stopRestTimer, 60000);
     }
     return;
   }
-  rest.dial.bigEl.textContent = fmtClock(remaining / 1000);
-  rest.dial.setProgress(remaining / rest.totalMs);
+  const sec = remaining / 1000;
+  const p = remaining / rest.totalMs;
+  if (rest.dial) {
+    rest.dial.bigEl.textContent = fmtClock(sec);
+    rest.dial.setProgress(p);
+  }
+  if (rest.timeEl) {
+    rest.timeEl.textContent = fmtClock(sec);
+    rest.ring.set(p);
+  }
 }
 
 function stopRestTimer() {
   clearInterval(rest.intervalId);
+  clearTimeout(rest.closeId);
+  document.body.classList.remove('has-timer');
   if (rest.el) {
     rest.el.remove();
     rest.el = null;
@@ -1920,7 +2033,7 @@ function buildContext() {
   for (const key of lastDays(7)) {
     const parts = [];
     const ws = workoutsOn(key);
-    if (ws.length) parts.push(`筋トレ ${ws.map((w) => `${w.templateName}[${w.exercises.map((e) => `${e.name} ${setsSummary(e.sets)}`).join(' / ')}]`).join(' ')}`);
+    if (ws.length) parts.push(`筋トレ ${ws.map((w) => `${w.templateName}[${w.exercises.map((e) => `${e.name} ${setsSummary(e.sets, e)}`).join(' / ')}]`).join(' ')}`);
     const rs = runsOn(key);
     if (rs.length) parts.push(`ラン ${rs.map((r) => `${fmtKm(r.distanceM)}km ${fmtDuration(r.durationSec)}`).join('、')}`);
     const p = proteinOn(key);

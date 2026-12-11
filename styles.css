@@ -340,7 +340,7 @@ button { cursor: pointer; touch-action: manipulation; -webkit-user-select: none;
 }
 .stepper .val { text-align: center; font-family: var(--num); font-size: var(--s-20); font-weight: 600; line-height: 1; }
 .stepper .val small { font-family: var(--jp); font-size: 0.6875rem; color: var(--chalk-dim); font-weight: 600; margin-left: 2px; }
-.exercise-foot { display: flex; gap: 14px; padding: 6px 0 4px; }
+.exercise-foot { display: flex; flex-wrap: wrap; gap: 6px 14px; padding: 6px 0 4px; }
 
 .quick-add { display: flex; gap: 8px; margin-top: 12px; }
 .quick-add input { flex: 1; }
@@ -479,6 +479,36 @@ input::placeholder, textarea::placeholder { color: #80868f; }
 }
 .timer-layer .caption { color: var(--chalk-dim); font-size: var(--s-14); }
 .timer-layer .row-btns { display: flex; gap: 10px; }
+
+/* small rest timer above the tabs; sheets (z-index 20) still open on top of it */
+.mini-timer {
+  position: fixed;
+  left: var(--pad);
+  right: var(--pad);
+  bottom: calc(var(--tab-h) + var(--safe-bottom) + 10px);
+  z-index: 15;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 8px 8px 10px;
+  background: var(--ink-2);
+  border: 1px solid var(--ink-4);
+  border-radius: 18px;
+  box-shadow: 0 8px 24px rgb(0 0 0 / 0.45);
+}
+.mini-timer .mini-main { flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; background: none; border: 0; color: inherit; padding: 0; text-align: left; }
+.mini-ring { width: 36px; height: 36px; flex: none; }
+.mini-ring .mini-plate { fill: var(--red); }
+.mini-ring .mini-track { fill: none; stroke: rgb(0 0 0 / 0.28); stroke-width: 4; }
+.mini-ring .mini-bar { fill: none; stroke: var(--chalk); stroke-width: 4; stroke-linecap: round; }
+.mini-text { display: grid; min-width: 0; }
+.mini-time { font-family: var(--num); font-size: var(--s-25); font-weight: 600; line-height: 1; }
+.mini-text small { color: var(--chalk-dim); font-size: 0.75rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mini-actions { display: flex; gap: 6px; flex: none; }
+.mini-timer.done { border-color: var(--red); animation: miniPulse 1.2s ease-in-out 3; }
+@keyframes miniPulse { 50% { box-shadow: 0 0 0 4px rgb(196 49 58 / 0.45); } }
+.has-timer .toast { bottom: calc(var(--tab-h) + var(--safe-bottom) + 76px); }
+.has-timer .screen { padding-bottom: 96px; }
 
 .toast {
   position: fixed;
