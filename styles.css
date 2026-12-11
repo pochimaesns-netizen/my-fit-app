@@ -364,6 +364,19 @@ button { cursor: pointer; touch-action: manipulation; -webkit-user-select: none;
 .effort-label { font-size: var(--s-12); color: var(--chalk-dim); font-weight: 600; }
 .profile-muscles { margin: 0 0 8px; font-size: var(--s-14); }
 .sheet .field .chips + .chips { margin-top: 8px; }
+
+/* ---------- treadmill and the day's comment ---------- */
+.run-alt { display: flex; justify-content: center; margin-top: 12px; }
+.segments { display: grid; gap: 12px; margin-top: 14px; }
+.segment { border: 1px solid var(--ink-3); border-radius: 14px; padding: 10px 12px 12px; }
+.segment-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+.segment-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0 12px; }
+.segment-grid .field { margin-top: 10px; }
+.dur { display: flex; align-items: center; gap: 6px; }
+.dur input { flex: 1; min-width: 0; }
+.dur span { color: var(--chalk-dim); font-size: var(--s-14); white-space: nowrap; }
+.seg-list { margin: 12px 0 0; padding-left: 1.3em; display: grid; gap: 6px; font-size: var(--s-14); }
+.day-note { margin: 0; white-space: pre-wrap; line-height: 1.75; }
 .exercise-foot { display: flex; flex-wrap: wrap; gap: 6px 14px; padding: 6px 0 4px; }
 
 .quick-add { display: flex; gap: 8px; margin-top: 12px; }

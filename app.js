@@ -2,7 +2,7 @@
 // All records stay in this device's storage. AI features call the Claude API
 // directly from the browser with the user's own key (stored only on this device).
 
-const APP_VERSION = '1.0.8';
+const APP_VERSION = '1.0.9';
 const STORAGE_KEY = 'kitae.v1';
 const API_URL = 'https://api.anthropic.com/v1/messages';
 
@@ -195,6 +195,8 @@ function defaultState() {
     water: { bottleMl: 2000, levelMl: null, log: [] },
     // per exercise name: { part, profile, repMin, repMax, stepKg, ai }
     exerciseMeta: {},
+    // per day: { text, at } — the AI's comment on the whole day
+    dayNotes: {},
     chat: [],
   };
 }
@@ -210,6 +212,7 @@ function mergeState(base, raw) {
   if (!merged.habitLog || typeof merged.habitLog !== 'object') merged.habitLog = {};
   if (!merged.water || typeof merged.water !== 'object' || !Array.isArray(merged.water.log)) merged.water = base.water;
   if (!merged.exerciseMeta || typeof merged.exerciseMeta !== 'object' || Array.isArray(merged.exerciseMeta)) merged.exerciseMeta = {};
+  if (!merged.dayNotes || typeof merged.dayNotes !== 'object' || Array.isArray(merged.dayNotes)) merged.dayNotes = {};
   return merged;
 }
 
@@ -297,6 +300,11 @@ function toast(message, opts = {}) {
 function openSheet(build) {
   const backdrop = h('div', { class: 'backdrop' });
   const sheet = h('div', { class: 'sheet', role: 'dialog', 'aria-modal': 'true' });
+  // sheets pass optional parts as null; the DOM would show them as the word "null"
+  const append = sheet.append.bind(sheet);
+  const replace = sheet.replaceChildren.bind(sheet);
+  sheet.append = (...nodes) => append(...nodes.filter((n) => n != null && n !== false));
+  sheet.replaceChildren = (...nodes) => replace(...nodes.filter((n) => n != null && n !== false));
   const close = () => backdrop.remove();
   backdrop.addEventListener('click', (e) => { if (e.target === backdrop) close(); });
   sheet.append(h('div', { class: 'grabber' }));
@@ -732,7 +740,7 @@ function homeScreen() {
     : lastWorkout ? `前回 ${fmtDateJp(lastWorkout.date)} ${lastWorkout.templateName}` : 'まだ記録がありません';
   const runDesc = state.activeRun
     ? '計測中'
-    : lastRun ? `前回 ${fmtDateJp(lastRun.date)} ${fmtKm(lastRun.distanceM)}km ${fmtDuration(lastRun.durationSec)}` : 'まだ記録がありません';
+    : lastRun ? `前回 ${fmtDateJp(lastRun.date)} ${lastRun.source === 'treadmill' ? 'トレッドミル' : `${fmtKm(lastRun.distanceM)}km`} ${fmtDuration(lastRun.durationSec)}` : 'まだ記録がありません';
   frag.append(section('トレーニング', null, h('div', { class: 'list' },
     h('div', { class: 'row', style: domain('red') },
       h('span', { class: 'swatch' }),
@@ -742,6 +750,8 @@ function homeScreen() {
       h('span', { class: 'swatch' }),
       h('div', { class: 'grow' }, h('div', { class: 'title', text: 'ラン' }), h('div', { class: 'desc', text: runDesc })),
       h('button', { type: 'button', class: 'btn small', text: state.activeRun ? '戻る' : '走る', onClick: () => go('run') })))));
+
+  frag.append(daySummarySection(today));
 
   // stand-alone timer for rests outside a logged session
   frag.append(section('タイマー', null,
@@ -760,6 +770,87 @@ function fmtTimerLabel(sec) {
   if (sec < 60) return `${sec}秒`;
   const rest = sec % 60;
   return `${Math.floor(sec / 60)}分${rest ? `${rest}秒` : ''}`;
+}
+
+/* one comment about the whole day, written by the AI when asked */
+const daily = { busy: false, error: '' };
+
+function daySummarySection(key) {
+  const note = state.dayNotes[key];
+  const body = h('div');
+  if (note) {
+    const t = new Date(note.at);
+    body.append(h('p', { class: 'day-note', text: note.text }),
+      h('p', { class: 'hint', text: `${t.getHours()}:${pad2(t.getMinutes())}までの記録をまとめました` }));
+  } else {
+    body.append(h('p', { class: 'hint', text: '筋トレ・ラン・食事・水・チェックをまとめて、AIがひとことコメントします。' }));
+  }
+  if (daily.busy) {
+    body.append(h('p', { class: 'hint', text: 'AIが今日の記録を見ています…' }));
+  } else if (state.settings.apiKey) {
+    body.append(h('div', { style: { marginTop: '10px' } },
+      h('button', { type: 'button', class: note ? 'link-btn' : 'btn ghost small', text: note ? 'もう一度まとめる' : '今日のまとめをもらう', onClick: askDaySummary })));
+  } else {
+    body.append(h('p', { class: 'hint', text: '設定でClaude APIのキーを入れると使えます。' }));
+  }
+  if (daily.error) body.append(h('p', { class: 'error-text', text: daily.error }));
+  return h('div', { style: domain('green') }, section('今日のまとめ', null, body));
+}
+
+// everything recorded on one day, in plain lines for the AI
+function dayRecordText(key) {
+  const lines = [];
+  for (const w of workoutsOn(key)) {
+    lines.push(`- 筋トレ「${w.templateName}」`);
+    for (const e of w.exercises) {
+      const prog = progressionFor(e.name);
+      lines.push(`  - ${e.name}: ${setsSummary(e.sets, e)}${e.effort ? `（最後のセット: ${EFFORT_SHORT[e.effort]}）` : ''}${prog?.short ? `｜アプリの判定: ${prog.short}` : ''}`);
+    }
+  }
+  if (key === dateKey() && state.session) lines.push(`- 筋トレ「${state.session.templateName}」を記録中（まだ保存していない）`);
+  for (const r of runsOn(key)) {
+    lines.push(r.source === 'treadmill'
+      ? `- トレッドミル ${fmtDuration(r.durationSec)}: ${(r.segments || []).map(segmentText).join('、')}（距離は計算で約${fmtKm(r.distanceM)}km）`
+      : `- ラン ${fmtKm(r.distanceM)}km ${fmtDuration(r.durationSec)}（${fmtPace(r.distanceM ? r.durationSec / (r.distanceM / 1000) : NaN)}/km）`);
+  }
+  if (!workoutsOn(key).length && !runsOn(key).length) lines.push('- 運動の記録なし');
+  const foods = state.foods.filter((f) => f.date === key);
+  lines.push(foods.length
+    ? `- 食事: ${foods.map((f) => `${f.label}（たんぱく質${fmtNum(f.proteinG)}g${f.kcal ? `・約${Math.round(f.kcal)}kcal` : ''}）`).join('、')}`
+    : '- 食事の記録なし');
+  lines.push(`- たんぱく質: ${fmtNum(proteinOn(key))}g（目標${fmtNum(state.settings.proteinTargetG)}g）`);
+  lines.push(`- 水: ${fmtL(waterOn(key))}L（目安${fmtL(waterTargetOn(key))}L）`);
+  const hl = state.habitLog[key] || {};
+  const habits = state.settings.habits;
+  if (habits.length) lines.push(`- 毎日のチェック: できた ${habits.filter((x) => hl[x]).join('、') || 'なし'}／まだ ${habits.filter((x) => !hl[x]).join('、') || 'なし'}`);
+  return lines.join('\n');
+}
+
+async function askDaySummary() {
+  if (daily.busy) return;
+  const key = dateKey();
+  daily.busy = true;
+  daily.error = '';
+  rerenderKeepScroll();
+  try {
+    const text = await callClaude({
+      model: state.settings.chatModel,
+      // thinking counts toward this limit
+      maxTokens: 4000,
+      system: 'あなたはこのユーザー専属のトレーニングコーチです。今日1日の記録を見て、日本語でまとめのコメントを書きます。最初に今日やったことを一言でまとめ、次によかった点を記録の数字を使って1〜2個、最後に気になる点や明日へのひとこと（たんぱく質や水が目標に届いていない、休養など）を1〜2個書きます。記録にないことは書かず、推測するときは推測だと書きます。医学的な診断はしません。見出しや箇条書きは使わず、2〜3段落・全体で250字くらいにします。',
+      messages: [{ role: 'user', content: `# 今日（${fmtDateJp(key)}）の記録\n${dayRecordText(key)}\n\n# 参考：直近7日間\n${buildContext()}` }],
+    });
+    if (!text || !text.trim()) throw new Error('まとめが空でした。もう一度試してください。');
+    state.dayNotes[key] = { text: text.trim(), at: Date.now() };
+    // keep the last 60 days
+    const keys = Object.keys(state.dayNotes).sort();
+    keys.slice(0, Math.max(0, keys.length - 60)).forEach((k) => { delete state.dayNotes[k]; });
+    save();
+  } catch (e) {
+    daily.error = e.message;
+  }
+  daily.busy = false;
+  rerenderKeepScroll();
 }
 
 function toggleHabit(key, name) {
@@ -2016,6 +2107,9 @@ function runScreen() {
     frag.append(h('div', { class: 'sec' }, notice('画面はつけたままにしてください', 'iPhoneでは画面を消すと位置情報の記録が止まります。アプリが画面を消えにくくしますが、ポケットに入れる時は画面ロックをしないでください。')));
   } else {
     frag.append(h('p', { class: 'hint', style: { textAlign: 'center' }, text: '走っている間は画面をつけたままにしてください。' }));
+    // indoors the GPS cannot measure anything, so treadmill runs are typed in
+    frag.append(h('div', { class: 'run-alt' },
+      h('button', { type: 'button', class: 'btn ghost small', onClick: treadmillSheet }, icon('plus'), 'ジムのトレッドミルを記録')));
   }
 
   const recent = state.runs.slice(0, 15);
@@ -2030,7 +2124,12 @@ function runScreen() {
       routeSketch(run.points),
       h('div', { class: 'grow' },
         h('div', { class: 'title', text: fmtDateJp(run.date) }),
-        h('div', { class: 'desc', text: `${fmtDuration(run.durationSec)}、${fmtPace(run.distanceM ? run.durationSec / (run.distanceM / 1000) : NaN)}/km${run.source === 'manual' ? '（手入力）' : ''}` })),
+        h('div', {
+          class: 'desc',
+          text: run.source === 'treadmill'
+            ? `トレッドミル ${fmtDuration(run.durationSec)}：${(run.segments || []).map(segmentText).join('、')}`
+            : `${fmtDuration(run.durationSec)}、${fmtPace(run.distanceM ? run.durationSec / (run.distanceM / 1000) : NaN)}/km${run.source === 'manual' ? '（手入力）' : ''}`,
+        })),
       h('span', { class: 'figure', text: `${fmtKm(run.distanceM)}km` }))))
       : h('p', { class: 'empty', text: 'スタートを押して走ると、ここに記録が残ります。' }),
     h('div', { style: { marginTop: '12px' } },
@@ -2292,18 +2391,35 @@ function parseDurationText(text) {
   return Number.isNaN(min) ? NaN : Math.round(min * 60);
 }
 
+// minutes and seconds in two boxes: the iPhone number pad has no ":" key
+function durationField(label, sec) {
+  const has = Number.isFinite(sec);
+  const s = has ? Math.max(0, Math.round(sec)) : 0;
+  const minInput = h('input', { type: 'text', inputmode: 'numeric', value: has ? String(Math.floor(s / 60)) : '', 'aria-label': `${label}（分）`, autocomplete: 'off' });
+  const secInput = h('input', { type: 'text', inputmode: 'numeric', value: has ? String(s % 60) : '', 'aria-label': `${label}（秒）`, autocomplete: 'off' });
+  const read = () => {
+    const m = parseInt(normalizeDigits(minInput.value), 10);
+    const x = parseInt(normalizeDigits(secInput.value), 10);
+    if (Number.isNaN(m) && Number.isNaN(x)) return NaN;
+    return (Number.isNaN(m) ? 0 : m) * 60 + (Number.isNaN(x) ? 0 : x);
+  };
+  const el = h('div', { class: 'field' }, h('span', { text: label }),
+    h('div', { class: 'dur' }, minInput, h('span', { text: '分' }), secInput, h('span', { text: '秒' })));
+  return { el, read, inputs: [minInput, secInput] };
+}
+
 function manualRunSheet() {
   openSheet((sheet, close) => {
     const dateInput = h('input', { type: 'date', value: dateKey() });
     const distInput = h('input', { type: 'number', inputmode: 'decimal', step: '0.01', min: '0', placeholder: '1.30' });
-    const timeInput = h('input', { type: 'text', inputmode: 'numeric', placeholder: '6:00' });
+    const time = durationField('時間', NaN);
     const err = h('p', { class: 'error-text', hidden: true });
     sheet.append(
       h('h2', { text: 'ランを手入力で記録' }),
       h('label', { class: 'field' }, h('span', { text: '日付' }), dateInput),
       h('div', { class: 'field-row' },
         h('label', { class: 'field' }, h('span', { text: '距離（km）' }), distInput),
-        h('label', { class: 'field' }, h('span', { text: '時間（分:秒）' }), timeInput)),
+        time.el),
       err,
       h('div', { class: 'sheet-actions' },
         h('button', { type: 'button', class: 'btn ghost', text: 'やめる', onClick: close }),
@@ -2314,9 +2430,9 @@ function manualRunSheet() {
           text: '記録する',
           onClick: () => {
             const km = parseFloat(normalizeDigits(distInput.value));
-            const sec = parseDurationText(timeInput.value);
+            const sec = time.read();
             if (!(km > 0) || !(sec > 0) || !dateInput.value) {
-              err.textContent = '距離と時間を入れてください。時間は「6:00」のように入力します。';
+              err.textContent = '距離と時間（分と秒）を入れてください。';
               err.hidden = false;
               return;
             }
@@ -2332,6 +2448,244 @@ function manualRunSheet() {
   });
 }
 
+/* treadmill at the gym: no GPS, so the run is kept as parts (intervals, walking, running) */
+const SEG_LABEL = { interval: 'インターバル', walk: '歩く', run: '走る' };
+const num0 = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
+
+function fmtMinSec(sec) {
+  const s = Math.max(0, Math.round(num0(sec)));
+  if (s < 60) return `${s}秒`;
+  const m = Math.floor(s / 60);
+  return s % 60 ? `${m}分${s % 60}秒` : `${m}分`;
+}
+
+// time and distance of one part; distance is speed × time, as the treadmill shows it
+function segmentTotals(seg) {
+  if (seg.type === 'interval') {
+    const sets = num0(seg.sets);
+    return {
+      sec: sets * (num0(seg.runSec) + num0(seg.restSec)),
+      meters: (sets * (num0(seg.runKmh) * num0(seg.runSec) + num0(seg.restKmh) * num0(seg.restSec))) / 3.6,
+    };
+  }
+  return { sec: num0(seg.sec), meters: (num0(seg.kmh) * num0(seg.sec)) / 3.6 };
+}
+
+function treadmillTotals(segments) {
+  return segments.reduce((acc, seg) => {
+    const t = segmentTotals(seg);
+    return { sec: acc.sec + t.sec, meters: acc.meters + t.meters };
+  }, { sec: 0, meters: 0 });
+}
+
+function segmentText(seg) {
+  const incline = num0(seg.inclinePct) ? `・傾斜${fmtNum(seg.inclinePct)}%` : '';
+  if (seg.type === 'interval') {
+    const rest = `休憩${fmtMinSec(seg.restSec)}${num0(seg.restKmh) ? ` ${fmtNum(seg.restKmh)}km/h` : ''}`;
+    return `${fmtNum(seg.runKmh)}km/h ${fmtMinSec(seg.runSec)}×${seg.sets}セット（${rest}）${incline}`;
+  }
+  return `${SEG_LABEL[seg.type] || '歩く'} ${fmtNum(seg.kmh)}km/h ${fmtMinSec(seg.sec)}${incline}`;
+}
+
+// checks one part and returns it with clean numbers, or what is missing
+function cleanSegment(seg, i) {
+  const at = `${i + 1}つ目（${SEG_LABEL[seg.type]}）`;
+  const pos = (v) => Number.isFinite(Number(v)) && Number(v) > 0;
+  const round1 = (v) => Math.round(Number(v) * 10) / 10;
+  const incline = clamp(round1(num0(seg.inclinePct)), 0, 40);
+  if (seg.type === 'interval') {
+    if (!pos(seg.runKmh)) return { error: `${at}の「走る速度」を入れてください。` };
+    if (!pos(seg.runSec)) return { error: `${at}の「走る時間」を入れてください。` };
+    if (!pos(seg.sets)) return { error: `${at}の「セット数」を入れてください。` };
+    return {
+      seg: {
+        type: 'interval',
+        sets: clamp(Math.round(seg.sets), 1, 50),
+        runSec: Math.round(seg.runSec),
+        runKmh: round1(seg.runKmh),
+        restSec: Math.max(0, Math.round(num0(seg.restSec))),
+        restKmh: Math.max(0, round1(num0(seg.restKmh))),
+        inclinePct: incline,
+      },
+    };
+  }
+  if (!pos(seg.kmh)) return { error: `${at}の「速度」を入れてください。` };
+  if (!pos(seg.sec)) return { error: `${at}の「時間」を入れてください。` };
+  return { seg: { type: seg.type === 'run' ? 'run' : 'walk', sec: Math.round(seg.sec), kmh: round1(seg.kmh), inclinePct: incline } };
+}
+
+function numberField(label, value, unit, integer) {
+  const input = h('input', { type: 'text', inputmode: integer ? 'numeric' : 'decimal', value: Number.isFinite(value) ? String(value) : '', 'aria-label': label, autocomplete: 'off' });
+  const el = h('label', { class: 'field' }, h('span', { text: label }), h('div', { class: 'dur' }, input, h('span', { text: unit })));
+  return { el, input, read: () => parseFloat(normalizeDigits(input.value)) };
+}
+
+async function aiParseTreadmill(text) {
+  const out = await callClaude({
+    model: state.settings.fastModel,
+    // thinking counts toward this limit
+    maxTokens: 2000,
+    system: 'トレッドミル（ランニングマシン）でやった運動の文章を読み取り、JSONだけを返します。形式: {"segments":[{"type":"interval","sets":セット数,"runSec":1回に走った秒数,"runKmh":走った速度,"restSec":1回の休憩の秒数,"restKmh":休憩中の速度,"inclinePct":傾斜},{"type":"walkかrun","sec":秒数,"kmh":速度,"inclinePct":傾斜}]}。書かれた順に並べます。「13キロ」「13km」のような速度は時速(km/h)です。「1分」は60秒です。休憩中に止まった場合や、休憩中の速度が書かれていない場合、restKmhは0にします。傾斜はトレッドミルの表示の数字をそのまま入れます（「度」と書かれていても数字はそのまま）。傾斜が書かれていなければ0、それ以外の書かれていない値はnullにします。運動の内容が読み取れないときは {"segments":[]} を返します。',
+    messages: [{ role: 'user', content: text }],
+  });
+  const json = extractJson(out);
+  const val = (v) => (v == null || v === '' || !Number.isFinite(Number(v)) ? null : Number(v));
+  const segs = (Array.isArray(json?.segments) ? json.segments : []).map((s) => {
+    if (!s || typeof s !== 'object') return null;
+    if (s.type === 'interval') {
+      return { type: 'interval', sets: val(s.sets), runSec: val(s.runSec), runKmh: val(s.runKmh), restSec: val(s.restSec) ?? 0, restKmh: val(s.restKmh) ?? 0, inclinePct: val(s.inclinePct) ?? 0 };
+    }
+    if (s.type === 'walk' || s.type === 'run') return { type: s.type, sec: val(s.sec), kmh: val(s.kmh), inclinePct: val(s.inclinePct) ?? 0 };
+    return null;
+  }).filter(Boolean);
+  if (!segs.length) throw new Error('内容を読み取れませんでした。下のボタンから区間を追加して入れてください。');
+  return segs.slice(0, 12);
+}
+
+function treadmillSheet() {
+  openSheet((sheet, close) => {
+    let segs = [];
+    let busy = false;
+    const dateInput = h('input', { type: 'date', value: dateKey() });
+    const textBox = h('textarea', { rows: 3, placeholder: '例：13キロで1分走って1分休憩を5セット。そのあと傾斜15で4.5キロ、20分歩いた', 'aria-label': 'トレッドミルでやったこと' });
+    const parseBtn = h('button', { type: 'button', class: 'btn ghost small', text: 'AIで読み取る' });
+    const list = h('div', { class: 'segments' });
+    const totalLine = h('p', { class: 'hint' });
+    const err = h('p', { class: 'error-text', hidden: true });
+    const showError = (msg) => {
+      err.textContent = msg;
+      err.hidden = !msg;
+    };
+    const drawTotal = () => {
+      const t = treadmillTotals(segs);
+      totalLine.textContent = segs.length ? `合計 ${fmtMinSec(t.sec)}・約${fmtKm(t.meters)}km（距離は速度×時間で計算）` : '下のボタンで区間を追加してください。';
+    };
+    const editor = (seg, i) => {
+      const fields = [];
+      const num = (label, key, unit, integer) => {
+        const f = numberField(label, seg[key], unit, integer);
+        f.input.addEventListener('input', () => {
+          seg[key] = f.read();
+          drawTotal();
+        });
+        fields.push(f.el);
+      };
+      const dur = (label, key) => {
+        const f = durationField(label, seg[key]);
+        f.inputs.forEach((x) => x.addEventListener('input', () => {
+          seg[key] = f.read();
+          drawTotal();
+        }));
+        fields.push(f.el);
+      };
+      if (seg.type === 'interval') {
+        num('走る速度', 'runKmh', 'km/h');
+        num('セット数', 'sets', 'セット', true);
+        dur('走る時間', 'runSec');
+        dur('休憩の時間', 'restSec');
+        num('休憩中の速度', 'restKmh', 'km/h');
+        num('傾斜', 'inclinePct', '%');
+      } else {
+        num('速度', 'kmh', 'km/h');
+        num('傾斜', 'inclinePct', '%');
+        dur('時間', 'sec');
+      }
+      return h('div', { class: 'segment' },
+        h('div', { class: 'segment-head' },
+          h('strong', { text: `${i + 1}. ${SEG_LABEL[seg.type]}` }),
+          h('button', {
+            type: 'button',
+            class: 'link-btn',
+            text: 'この区間を消す',
+            onClick: () => {
+              segs.splice(i, 1);
+              drawList();
+            },
+          })),
+        h('div', { class: 'segment-grid' }, fields),
+        seg.type === 'interval' ? h('p', { class: 'hint', text: '休憩で止まったときは、休憩中の速度は0のままで大丈夫です。' }) : null);
+    };
+    const drawList = () => {
+      list.replaceChildren(...segs.map(editor));
+      drawTotal();
+    };
+    const addSeg = (type) => {
+      segs.push(type === 'interval'
+        ? { type, sets: null, runSec: 60, runKmh: null, restSec: 60, restKmh: 0, inclinePct: 0 }
+        : { type, sec: null, kmh: null, inclinePct: 0 });
+      drawList();
+    };
+    parseBtn.addEventListener('click', async () => {
+      const text = textBox.value.trim();
+      if (!text || busy) return;
+      busy = true;
+      parseBtn.disabled = true;
+      parseBtn.textContent = '読み取り中…';
+      showError('');
+      try {
+        segs = await aiParseTreadmill(text);
+        drawList();
+      } catch (e) {
+        showError(e.message);
+      }
+      busy = false;
+      parseBtn.disabled = false;
+      parseBtn.textContent = 'AIで読み取る';
+    });
+    sheet.append(
+      h('h2', { text: 'トレッドミルを記録' }),
+      h('p', { class: 'hint', text: 'GPSは使いません。速度・時間・傾斜は、トレッドミルの表示の数字を入れてください（傾斜はふつう%表示です）。' }),
+      h('label', { class: 'field' }, h('span', { text: '日付' }), dateInput),
+      state.settings.apiKey
+        ? h('div', { class: 'field' }, h('span', { text: '文章で入れる（AIが区間に分けます）' }), textBox, h('div', { style: { marginTop: '8px' } }, parseBtn))
+        : null,
+      list,
+      h('div', { class: 'chips', style: { marginTop: '12px' } },
+        h('button', { type: 'button', class: 'chip', text: '＋ インターバル', onClick: () => addSeg('interval') }),
+        h('button', { type: 'button', class: 'chip', text: '＋ 歩く', onClick: () => addSeg('walk') }),
+        h('button', { type: 'button', class: 'chip', text: '＋ 走る', onClick: () => addSeg('run') })),
+      totalLine,
+      err,
+      h('div', { class: 'sheet-actions' },
+        h('button', { type: 'button', class: 'btn ghost', text: 'やめる', onClick: close }),
+        h('button', {
+          type: 'button',
+          class: 'btn',
+          style: domain('blue'),
+          text: '記録する',
+          onClick: () => {
+            if (!segs.length) {
+              showError('区間を1つ以上追加してください。');
+              return;
+            }
+            if (!dateInput.value) {
+              showError('日付を入れてください。');
+              return;
+            }
+            const clean = [];
+            for (let i = 0; i < segs.length; i += 1) {
+              const r = cleanSegment(segs[i], i);
+              if (r.error) {
+                showError(r.error);
+                return;
+              }
+              clean.push(r.seg);
+            }
+            const t = treadmillTotals(clean);
+            const startedAt = dateInput.value === dateKey() ? Date.now() : keyToDate(dateInput.value).getTime();
+            state.runs.unshift({ id: uid(), date: dateInput.value, startedAt, durationSec: t.sec, distanceM: Math.round(t.meters), points: [], source: 'treadmill', segments: clean });
+            state.runs.sort((a, b) => (b.date === a.date ? b.startedAt - a.startedAt : b.date.localeCompare(a.date)));
+            save();
+            close();
+            render();
+            toast('トレッドミルを記録しました');
+          },
+        })),
+    );
+    drawTotal();
+  });
+}
+
 function runDetailSheet(run) {
   openSheet((sheet, close) => {
     const big = routeSketch(run.points);
@@ -2343,7 +2697,11 @@ function runDetailSheet(run) {
       h('div', { class: 'metrics', style: { marginTop: '12px' } },
         h('div', { class: 'metric' }, h('div', { class: 'v', text: fmtKm(run.distanceM) }), h('div', { class: 'l', text: '距離 km' })),
         h('div', { class: 'metric' }, h('div', { class: 'v', text: fmtDuration(run.durationSec) }), h('div', { class: 'l', text: '時間' })),
-        h('div', { class: 'metric' }, h('div', { class: 'v', text: fmtPace(run.distanceM ? run.durationSec / (run.distanceM / 1000) : NaN) }), h('div', { class: 'l', text: 'ペース /km' }))),
+        run.source === 'treadmill'
+          ? h('div', { class: 'metric' }, h('div', { class: 'v', text: fmtNum(Math.round((run.distanceM / Math.max(1, run.durationSec)) * 36) / 10) }), h('div', { class: 'l', text: '平均 km/h' }))
+          : h('div', { class: 'metric' }, h('div', { class: 'v', text: fmtPace(run.distanceM ? run.durationSec / (run.distanceM / 1000) : NaN) }), h('div', { class: 'l', text: 'ペース /km' }))),
+      run.source === 'treadmill' ? h('ol', { class: 'seg-list' }, (run.segments || []).map((s) => h('li', { text: segmentText(s) }))) : null,
+      run.source === 'treadmill' ? h('p', { class: 'hint', text: 'トレッドミルの記録です。距離は速度×時間から計算した目安です。' }) : null,
       h('div', { class: 'sheet-actions' },
         h('button', {
           type: 'button',
@@ -2708,7 +3066,7 @@ function buildContext() {
     const ws = workoutsOn(key);
     if (ws.length) parts.push(`筋トレ ${ws.map((w) => `${w.templateName}[${w.exercises.map((e) => `${e.name} ${setsSummary(e.sets, e)}`).join(' / ')}]`).join(' ')}`);
     const rs = runsOn(key);
-    if (rs.length) parts.push(`ラン ${rs.map((r) => `${fmtKm(r.distanceM)}km ${fmtDuration(r.durationSec)}`).join('、')}`);
+    if (rs.length) parts.push(`ラン ${rs.map((r) => (r.source === 'treadmill' ? `トレッドミル ${fmtDuration(r.durationSec)}（${(r.segments || []).map(segmentText).join('、')}）` : `${fmtKm(r.distanceM)}km ${fmtDuration(r.durationSec)}`)).join('、')}`);
     const p = proteinOn(key);
     if (p) parts.push(`たんぱく質 ${fmtNum(p)}g`);
     const wml = waterOn(key);
@@ -3063,7 +3421,7 @@ function registerServiceWorker() {
 
 // switch to a new version right away when nothing is in progress
 function offerUpdate(worker) {
-  if (state.activeRun || rest.el || coach.busy || photo.busy) return; // try again the next time the app is opened
+  if (state.activeRun || rest.el || coach.busy || photo.busy || daily.busy || library.busy) return; // try again the next time the app is opened
   const typing = document.activeElement?.matches?.('input, textarea');
   if (state.session || typing || layer.querySelector('.backdrop')) {
     toast('新しいバージョンがあります', { action: '更新する', duration: 6000, onAction: () => applyUpdate(worker) });
