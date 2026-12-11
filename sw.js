@@ -1,5 +1,5 @@
 // KITAE service worker: keeps the app shell available offline.
-const CACHE = 'kitae-v1.0.9';
+const CACHE = 'kitae-v1.0.10';
 const SHELL = [
   './',
   './index.html',

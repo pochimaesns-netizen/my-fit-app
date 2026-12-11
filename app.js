@@ -2,7 +2,7 @@
 // All records stay in this device's storage. AI features call the Claude API
 // directly from the browser with the user's own key (stored only on this device).
 
-const APP_VERSION = '1.0.9';
+const APP_VERSION = '1.0.10';
 const STORAGE_KEY = 'kitae.v1';
 const API_URL = 'https://api.anthropic.com/v1/messages';
 
@@ -814,6 +814,9 @@ function dayRecordText(key) {
       : `- ラン ${fmtKm(r.distanceM)}km ${fmtDuration(r.durationSec)}（${fmtPace(r.distanceM ? r.durationSec / (r.distanceM / 1000) : NaN)}/km）`);
   }
   if (!workoutsOn(key).length && !runsOn(key).length) lines.push('- 運動の記録なし');
+  // the week so far (Monday to this day), so the comment can talk about the distance
+  const weekRuns = weekDates(keyToDate(key)).map((d) => dateKey(d)).filter((k) => k <= key).flatMap((k) => runsOn(k));
+  if (weekRuns.length) lines.push(`- 今週（月曜から）のラン・トレッドミル: ${weekRuns.length}回、合計約${fmtKm(weekRuns.reduce((sum, r) => sum + (Number(r.distanceM) || 0), 0))}km`);
   const foods = state.foods.filter((f) => f.date === key);
   lines.push(foods.length
     ? `- 食事: ${foods.map((f) => `${f.label}（たんぱく質${fmtNum(f.proteinG)}g${f.kcal ? `・約${Math.round(f.kcal)}kcal` : ''}）`).join('、')}`
@@ -837,7 +840,7 @@ async function askDaySummary() {
       model: state.settings.chatModel,
       // thinking counts toward this limit
       maxTokens: 4000,
-      system: 'あなたはこのユーザー専属のトレーニングコーチです。今日1日の記録を見て、日本語でまとめのコメントを書きます。最初に今日やったことを一言でまとめ、次によかった点を記録の数字を使って1〜2個、最後に気になる点や明日へのひとこと（たんぱく質や水が目標に届いていない、休養など）を1〜2個書きます。記録にないことは書かず、推測するときは推測だと書きます。医学的な診断はしません。見出しや箇条書きは使わず、2〜3段落・全体で250字くらいにします。',
+      system: 'あなたはこのユーザー専属のトレーニングコーチです。今日1日の記録を見て、日本語でまとめのコメントを書きます。最初に今日やったことを一言でまとめます。運動した日は、運動の量（筋トレの種目とセット数、ランやトレッドミルの距離と時間、今週の合計距離）に必ず触れます。次によかった点を記録の数字を使って1〜2個、気になる点や明日へのひとこと（たんぱく質や水が目標に届いていない、休養など）を1〜2個書き、最後に1日全体を見た感想をひとこと添えます。トレッドミルの距離は速度×時間から計算した値なので「約」をつけます。記録にないことは書かず、推測するときは推測だと書きます。医学的な診断はしません。見出しや箇条書きは使わず、3段落・全体で300字くらいにします。',
       messages: [{ role: 'user', content: `# 今日（${fmtDateJp(key)}）の記録\n${dayRecordText(key)}\n\n# 参考：直近7日間\n${buildContext()}` }],
     });
     if (!text || !text.trim()) throw new Error('まとめが空でした。もう一度試してください。');
@@ -3066,7 +3069,7 @@ function buildContext() {
     const ws = workoutsOn(key);
     if (ws.length) parts.push(`筋トレ ${ws.map((w) => `${w.templateName}[${w.exercises.map((e) => `${e.name} ${setsSummary(e.sets, e)}`).join(' / ')}]`).join(' ')}`);
     const rs = runsOn(key);
-    if (rs.length) parts.push(`ラン ${rs.map((r) => (r.source === 'treadmill' ? `トレッドミル ${fmtDuration(r.durationSec)}（${(r.segments || []).map(segmentText).join('、')}）` : `${fmtKm(r.distanceM)}km ${fmtDuration(r.durationSec)}`)).join('、')}`);
+    if (rs.length) parts.push(`ラン ${rs.map((r) => (r.source === 'treadmill' ? `トレッドミル ${fmtDuration(r.durationSec)}・約${fmtKm(r.distanceM)}km（${(r.segments || []).map(segmentText).join('、')}）` : `${fmtKm(r.distanceM)}km ${fmtDuration(r.durationSec)}`)).join('、')}`);
     const p = proteinOn(key);
     if (p) parts.push(`たんぱく質 ${fmtNum(p)}g`);
     const wml = waterOn(key);
