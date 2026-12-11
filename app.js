@@ -2,7 +2,7 @@
 // All records stay in this device's storage. AI features call the Claude API
 // directly from the browser with the user's own key (stored only on this device).
 
-const APP_VERSION = '1.0.6';
+const APP_VERSION = '1.0.7';
 const STORAGE_KEY = 'kitae.v1';
 const API_URL = 'https://api.anthropic.com/v1/messages';
 
@@ -191,6 +191,8 @@ function defaultState() {
     habitLog: {},
     // levelMl stays null until the first tap tells the app how full the bottle is
     water: { bottleMl: 2000, levelMl: null, log: [] },
+    // per exercise name: { part, targetReps, ai }
+    exerciseMeta: {},
     chat: [],
   };
 }
@@ -205,6 +207,7 @@ function mergeState(base, raw) {
   if (!Array.isArray(merged.settings.habits)) merged.settings.habits = base.settings.habits;
   if (!merged.habitLog || typeof merged.habitLog !== 'object') merged.habitLog = {};
   if (!merged.water || typeof merged.water !== 'object' || !Array.isArray(merged.water.log)) merged.water = base.water;
+  if (!merged.exerciseMeta || typeof merged.exerciseMeta !== 'object' || Array.isArray(merged.exerciseMeta)) merged.exerciseMeta = {};
   return merged;
 }
 
@@ -791,6 +794,8 @@ function menuScreen() {
     h('div', { style: { marginTop: '12px' } },
       h('button', { type: 'button', class: 'btn ghost small', onClick: () => editTemplateSheet(null) }, icon('plus'), 'メニューを作る'))));
 
+  frag.append(recordsSection());
+
   const recent = state.workouts.slice(0, 12);
   frag.append(section('これまでの記録', recent.length ? `${state.workouts.length}回` : null,
     recent.length
@@ -859,15 +864,38 @@ function sessionScreen() {
         h('h3', { text: ex.name }),
         bw ? h('button', { type: 'button', class: 'link-btn', text: `体重 ${fmtNum(bodyWeight)}kg`, onClick: editBodyWeightSheet }) : null),
       h('p', { class: 'prev', text: prev ? `前回 ${fmtDateJp(prev.date)}：${setsSummary(prev.sets, prev)}` : '初めての種目です' }));
+    const prog = prev ? progressionFor(ex.name) : null;
+    if (prog?.level === 'up') {
+      block.append(h('div', { class: 'prog-hint' },
+        h('span', { text: '重量アップのタイミングです' }),
+        h('button', { type: 'button', class: 'link-btn', text: `${weightLabel(prog.nextKg, bw)}にする`, onClick: () => updateSet(ei, 0, { weightKg: prog.nextKg }) })));
+    } else if (prog?.level === 'soon') {
+      block.append(h('p', { class: 'prog-hint', text: `最後のセットで${prog.goal + 2}回できたら、次回は重量アップです` }));
+    }
     ex.sets.forEach((set, si) => {
       const minus = () => updateSet(ei, si, { weightKg: Math.max(bw ? -bodyWeight : 0, Math.round((set.weightKg - step) * 10) / 10) });
       const plus = () => updateSet(ei, si, { weightKg: Math.round((set.weightKg + step) * 10) / 10 });
+      // tapping the number opens the keyboard, so 70kg does not take 28 taps
+      const typeWeight = () => numberInputSheet({
+        title: `${ex.name} ${si + 1}セット目の${bw ? '加重' : '重さ'}`,
+        label: bw ? '重さ（kg）0なら自重だけ' : '重さ（kg）',
+        value: set.weightKg,
+        signed: bw,
+        onSave: (v) => updateSet(ei, si, { weightKg: Math.max(bw ? -bodyWeight : 0, v) }),
+      });
+      const typeReps = () => numberInputSheet({
+        title: `${ex.name} ${si + 1}セット目の回数`,
+        label: '回数',
+        value: set.reps,
+        integer: true,
+        onSave: (v) => updateSet(ei, si, { reps: Math.max(0, Math.round(v)) }),
+      });
       block.append(h('div', { class: set.done ? 'set done' : 'set' },
         h('span', { class: 'idx', text: si + 1 }),
         bw
-          ? stepper(set.weightKg ? fmtAdded(set.weightKg).replace('kg', '') : '自重', set.weightKg ? 'kg' : '', minus, plus, `${ex.name} ${si + 1}セット目の加重`)
-          : stepper(fmtNum(set.weightKg), 'kg', minus, plus, `${ex.name} ${si + 1}セット目の重さ`),
-        stepper(String(set.reps), '回', () => updateSet(ei, si, { reps: Math.max(0, set.reps - 1) }), () => updateSet(ei, si, { reps: set.reps + 1 }), `${ex.name} ${si + 1}セット目の回数`),
+          ? stepper(set.weightKg ? fmtAdded(set.weightKg).replace('kg', '') : '自重', set.weightKg ? 'kg' : '', minus, plus, `${ex.name} ${si + 1}セット目の加重`, typeWeight)
+          : stepper(fmtNum(set.weightKg), 'kg', minus, plus, `${ex.name} ${si + 1}セット目の重さ`, typeWeight),
+        stepper(String(set.reps), '回', () => updateSet(ei, si, { reps: Math.max(0, set.reps - 1) }), () => updateSet(ei, si, { reps: set.reps + 1 }), `${ex.name} ${si + 1}セット目の回数`, typeReps),
         h('button', {
           type: 'button',
           class: 'check',
@@ -885,14 +913,44 @@ function sessionScreen() {
     frag.append(block);
   });
 
-  // quick add
+  // quick add, with name suggestions from the first letter
   const input = h('input', { type: 'text', placeholder: '例：ラットプル 40キロ 12回 3セット', 'aria-label': '種目を文字で追加', enterkeyhint: 'done' });
   const err = h('p', { class: 'error-text', hidden: true });
   const addBtn = h('button', { type: 'button', class: 'btn small', text: '追加' });
+  const suggestLabel = h('p', { class: 'hint' });
+  const suggestBox = h('div', { class: 'chips suggest' });
+  const inSession = () => state.session.exercises.map((e) => e.name);
+  const addByName = (name) => {
+    const text = normalizeDigits(input.value);
+    const firstNum = text.search(/\d/);
+    if (firstNum >= 0) {
+      // keep the numbers typed after the name, e.g. "ラットプル 40キロ"
+      input.value = `${name} ${text.slice(firstNum)}`;
+      submit();
+      return;
+    }
+    state.session.exercises.push(buildExercise(name, 0, 0, 0));
+    save();
+    rerenderKeepScroll();
+    toast(`${name}を追加しました`);
+  };
+  const drawSuggest = () => {
+    const query = input.value.trim();
+    const names = query ? suggestExercises(query, inSession()) : recordedExerciseNames().filter((n) => !inSession().includes(n)).slice(0, 6);
+    if (names.length) suggestLabel.textContent = query ? '候補（タップで追加）' : '最近の種目（タップで追加）';
+    else suggestLabel.textContent = query ? '候補なし。「追加」で新しい種目にできます' : '1文字入れると候補が出ます';
+    suggestBox.replaceChildren(...names.map((name) => h('button', { type: 'button', class: 'chip', text: name, onClick: () => addByName(name) })));
+  };
+  input.addEventListener('input', drawSuggest);
   const submit = async () => {
     const text = input.value.trim();
     if (!text) return;
     err.hidden = true;
+    // a name alone (no numbers or units) is added as it is, without asking the AI
+    if (!/\d|キロ|kg|㎏|回|セット|レップ/i.test(normalizeDigits(text))) {
+      addByName(text);
+      return;
+    }
     let parsed = parseWorkoutText(text);
     if (!parsed && state.settings.apiKey) {
       addBtn.disabled = true;
@@ -924,7 +982,11 @@ function sessionScreen() {
   };
   addBtn.addEventListener('click', submit);
   input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); submit(); } });
+  drawSuggest();
+  // the suggestions sit above the box, so the iPhone keyboard does not cover them
   frag.append(section('種目を追加', null,
+    suggestLabel,
+    suggestBox,
     h('div', { class: 'quick-add' }, input, addBtn),
     err,
     h('p', { class: 'hint', text: 'キーボードのマイクで話して入力しても大丈夫です。' })));
@@ -946,17 +1008,76 @@ function sessionScreen() {
   return frag;
 }
 
-function stepper(valueText, unit, onMinus, onPlus, label) {
+function stepper(valueText, unit, onMinus, onPlus, label, onTap) {
+  const val = onTap
+    ? h('button', { type: 'button', class: 'val', 'aria-label': `${label}を入力`, onClick: onTap }, valueText, h('small', { text: unit }))
+    : h('span', { class: 'val' }, valueText, h('small', { text: unit }));
   return h('div', { class: 'stepper', role: 'group', 'aria-label': label },
     h('button', { type: 'button', 'aria-label': `${label}を減らす`, text: '−', onClick: onMinus }),
-    h('span', { class: 'val' }, valueText, h('small', { text: unit })),
+    val,
     h('button', { type: 'button', 'aria-label': `${label}を増やす`, text: '+', onClick: onPlus }));
 }
 
 function updateSet(ei, si, patch) {
-  Object.assign(state.session.exercises[ei].sets[si], patch);
+  const sets = state.session.exercises[ei].sets;
+  Object.assign(sets[si], patch);
+  if ('weightKg' in patch) {
+    if (si === 0) {
+      // the first set's weight carries over to later sets that were not changed by hand
+      sets.slice(1).forEach((s) => { if (!s.weightSet && !s.done) s.weightKg = patch.weightKg; });
+    } else {
+      sets[si].weightSet = true;
+    }
+  }
   save();
   rerenderKeepScroll();
+}
+
+function numberInputSheet({ title, label, value, integer, signed, onSave }) {
+  // signed: bodyweight sets, where minus means assisted; the iPhone number pad has no minus key
+  let negative = Boolean(signed) && value < 0;
+  const input = h('input', { type: 'text', inputmode: integer ? 'numeric' : 'decimal', value: String(signed ? Math.abs(value) : value), 'aria-label': label, enterkeyhint: 'done', autocomplete: 'off' });
+  let closeSheet = null;
+  const err = h('p', { class: 'error-text', hidden: true });
+  const signChips = signed ? h('div', { class: 'chips' }) : null;
+  const drawSign = () => signChips.replaceChildren(...[['加重（＋）', false], ['アシスト（−）', true]].map(([text, neg]) => h('button', {
+    type: 'button',
+    class: neg === negative ? 'chip on' : 'chip',
+    'aria-pressed': neg === negative ? 'true' : 'false',
+    text,
+    onMousedown: (e) => e.preventDefault(),
+    onClick: () => {
+      negative = neg;
+      drawSign();
+      input.focus();
+    },
+  })));
+  if (signed) drawSign();
+  const commit = () => {
+    let v = parseFloat(normalizeDigits(input.value).replace('−', '-'));
+    if (!Number.isFinite(v)) {
+      err.textContent = '数字を入れてください。';
+      err.hidden = false;
+      return;
+    }
+    if (signed) v = negative ? -Math.abs(v) : Math.abs(v);
+    closeSheet();
+    onSave(Math.round(v * 10) / 10);
+  };
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); commit(); } });
+  closeSheet = openSheet((sheet, close) => {
+    sheet.append(
+      h('h2', { text: title }),
+      signChips,
+      h('label', { class: 'field' }, h('span', { text: label }), input),
+      err,
+      h('div', { class: 'sheet-actions' },
+        h('button', { type: 'button', class: 'btn ghost', text: 'やめる', onClick: close }),
+        h('button', { type: 'button', class: 'btn', style: domain('red'), text: '決定', onClick: commit })));
+  });
+  // still inside the tap, so the iPhone keyboard opens right away
+  input.focus();
+  input.setSelectionRange(0, input.value.length);
 }
 
 function toggleSet(ei, si, btn) {
@@ -992,10 +1113,13 @@ function toggleBodyweight(ei) {
   const ex = state.session.exercises[ei];
   ex.bodyweight = !isBw(ex);
   // the weight changes meaning (extra weight vs. the whole weight), so start again from zero
-  ex.sets.forEach((s) => { s.weightKg = 0; });
+  ex.sets.forEach((s) => {
+    s.weightKg = 0;
+    delete s.weightSet;
+  });
   save();
   rerenderKeepScroll();
-  toast(ex.bodyweight ? `${ex.name}を自重で記録します` : `${ex.name}を重さで記録します`);
+  toast(ex.bodyweight ?`${ex.name}を自重で記録します` : `${ex.name}を重さで記録します`);
 }
 
 function editBodyWeightSheet() {
@@ -1192,6 +1316,274 @@ function editTemplateSheet(template) {
         })),
     );
   });
+}
+
+/* ------------------------------------------------------------------ */
+/* EXERCISE LIBRARY: body parts, latest records, when to add weight     */
+/* ------------------------------------------------------------------ */
+const PARTS = ['肩', '腕', '胸', '背', '脚', '腹', 'その他'];
+const MAIN_PARTS = ['肩', '腕', '胸', '背'];
+
+// common exercises for suggestions: [name, part, reading of a kanji name]
+const COMMON_EXERCISES = [
+  ['ベンチプレス', '胸'], ['インクラインベンチプレス', '胸'], ['ダンベルプレス', '胸'], ['インクラインダンベルプレス', '胸'],
+  ['ダンベルフライ', '胸'], ['チェストプレス', '胸'], ['ペックフライ', '胸'], ['ケーブルクロスオーバー', '胸'], ['ディップス', '胸'],
+  ['腕立て伏せ', '胸', 'うでたてふせ'],
+  ['ラットプルダウン', '背'], ['懸垂', '背', 'けんすい'], ['チンニング', '背'], ['ベントオーバーロウ', '背'], ['ワンハンドロウ', '背'],
+  ['シーテッドロウ', '背'], ['ケーブルロウ', '背'], ['デッドリフト', '背'], ['バックエクステンション', '背'], ['シュラッグ', '背'],
+  ['ショルダープレス', '肩'], ['ダンベルショルダープレス', '肩'], ['サイドレイズ', '肩'], ['フロントレイズ', '肩'], ['リアレイズ', '肩'],
+  ['アップライトロウ', '肩'], ['フェイスプル', '肩'],
+  ['バーベルカール', '腕'], ['ダンベルカール', '腕'], ['ハンマーカール', '腕'], ['インクラインカール', '腕'], ['プリーチャーカール', '腕'],
+  ['トライセプスプレスダウン', '腕'], ['フレンチプレス', '腕'], ['キックバック', '腕'], ['ナローベンチプレス', '腕'],
+  ['リストカール', '腕'], ['リバースリストカール', '腕'],
+  ['スクワット', '脚'], ['レッグプレス', '脚'], ['レッグエクステンション', '脚'], ['レッグカール', '脚'], ['ランジ', '脚'], ['カーフレイズ', '脚'],
+  ['クランチ', '腹'], ['腹筋', '腹', 'ふっきん'], ['レッグレイズ', '腹'], ['アブローラー', '腹'],
+];
+
+// for names not in the list; the more specific groups come first (レッグカール before カール)
+const PART_RULES = [
+  ['腹', /腹筋|クランチ|レッグレイズ|プランク|アブ|シットアップ/],
+  ['脚', /スクワット|レッグプレス|レッグエクステンション|レッグカール|ランジ|カーフ|ブルガリアン|ヒップ/],
+  ['肩', /ショルダー|サイドレイズ|フロントレイズ|リアレイズ|リアデルト|アップライト|フェイスプル|ミリタリー|オーバーヘッド|肩/],
+  ['胸', /腕立て|プッシュアップ|ディップス/],
+  ['腕', /カール|トライセプス|フレンチ|キックバック|プレスダウン|スカル|ナロー|前腕|上腕|二頭|三頭|腕/],
+  ['胸', /ベンチ|チェスト|フライ|ペック|クロスオーバー|プレス|胸/],
+  ['背', /ラット|ロウ|ローイング|懸垂|チンニング|チンアップ|プルアップ|デッドリフト|プルダウン|シュラッグ|バックエクステンション|背/],
+];
+
+const toKatakana = (s) => s.replace(/[ぁ-ゖ]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 0x60));
+const normName = (s) => toKatakana(String(s).normalize('NFKC').toLowerCase().replace(/\s+/g, ''));
+const shortDate = (key) => {
+  const d = keyToDate(key);
+  return `${d.getMonth() + 1}/${d.getDate()}`;
+};
+const weightLabel = (kg, bw) => (bw ? `自重${fmtAdded(kg)}` : `${fmtNum(kg)}kg`);
+const metaOf = (name) => state.exerciseMeta[name] || {};
+
+function setMeta(name, patch) {
+  state.exerciseMeta[name] = { ...metaOf(name), ...patch };
+  save();
+}
+
+function partOf(name) {
+  const meta = metaOf(name);
+  if (PARTS.includes(meta.part)) return meta.part;
+  const common = COMMON_EXERCISES.find(([n]) => n === name);
+  if (common) return common[1];
+  const rule = PART_RULES.find(([, re]) => re.test(name));
+  return rule ? rule[0] : 'その他';
+}
+
+// saved sessions of one exercise, newest first
+function exerciseHistory(name, limit = 6) {
+  const out = [];
+  for (const w of state.workouts) {
+    const ex = w.exercises.find((e) => e.name === name);
+    if (ex && ex.sets.length) out.push({ date: w.date, sets: ex.sets, bodyweight: ex.bodyweight === true, bodyWeightKg: ex.bodyWeightKg });
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+// exercises that have a saved record, most recent first
+function recordedExerciseNames() {
+  const seen = new Set();
+  for (const w of state.workouts) for (const e of w.exercises) seen.add(e.name);
+  return [...seen];
+}
+
+function targetRepsFor(name) {
+  const meta = metaOf(name);
+  if (meta.targetReps) return meta.targetReps;
+  for (const t of state.templates) {
+    const e = t.exercises.find((x) => x.name === name);
+    if (e && Number(e.reps) > 0) return Number(e.reps);
+  }
+  return 10;
+}
+
+// Epley estimate from the best set; left out for sets over 15 reps, where it is unreliable
+function estimateOneRm(entry) {
+  let best = 0;
+  for (const s of entry.sets) {
+    if (!s.reps || s.reps > 15) continue;
+    const load = entry.bodyweight ? (Number(entry.bodyWeightKg) || 0) + s.weightKg : s.weightKg;
+    if (load > 0) best = Math.max(best, load * (1 + s.reps / 30));
+  }
+  return best ? Math.round(best * 10) / 10 : null;
+}
+
+// "2-for-2": two or more reps over the goal on the last set, two sessions in a row at the same weight
+function progressionFor(name) {
+  const hist = exerciseHistory(name, 2);
+  if (!hist.length) return null;
+  const goal = targetRepsFor(name);
+  const lastSetOf = (entry) => entry.sets[entry.sets.length - 1];
+  const last = hist[0];
+  const over = (entry) => lastSetOf(entry).reps >= goal + 2;
+  const step = Number(state.settings.weightStepKg) || 2.5;
+  if (over(last) && hist[1] && lastSetOf(hist[1]).weightKg === lastSetOf(last).weightKg && over(hist[1])) {
+    const nextKg = Math.round((lastSetOf(last).weightKg + step) * 10) / 10;
+    const label = weightLabel(nextKg, last.bodyweight);
+    return { level: 'up', goal, nextKg, short: `↑ 次は${label}`, text: `重量を上げるタイミングです。次は${label}で${goal}回を目指しましょう。` };
+  }
+  if (over(last)) return { level: 'soon', goal, short: 'もうすぐ重量アップ', text: `最後のセットで${goal + 2}回以上できました。次回もできたら重量アップです。` };
+  if (last.sets.every((s) => s.reps >= goal)) return { level: 'keep', goal, short: `全セット${goal}回クリア`, text: `全セットで目標の${goal}回に届いています。最後のセットで${goal + 2}回を目指しましょう。` };
+  return { level: 'build', goal, short: '', text: `この重さで、全セット${goal}回を目指しましょう。` };
+}
+
+// names to offer when adding an exercise: recorded ones first, then menus, then the common list
+function knownExerciseNames() {
+  const seen = new Set();
+  const out = [];
+  const add = (n) => {
+    if (n && !seen.has(n)) {
+      seen.add(n);
+      out.push(n);
+    }
+  };
+  recordedExerciseNames().forEach(add);
+  state.templates.forEach((t) => t.exercises.forEach((e) => add(e.name)));
+  COMMON_EXERCISES.forEach(([n]) => add(n));
+  return out;
+}
+
+function suggestExercises(query, exclude = [], limit = 8) {
+  const q = normName(String(query).split(/[0-9０-９]/)[0]);
+  if (!q) return [];
+  const reading = (n) => {
+    const c = COMMON_EXERCISES.find(([x]) => x === n);
+    return c && c[2] ? normName(c[2]) : '';
+  };
+  const hits = knownExerciseNames()
+    .filter((n) => !exclude.includes(n))
+    .map((n) => {
+      const key = normName(n);
+      const kana = reading(n);
+      if (key.startsWith(q) || (kana && kana.startsWith(q))) return { n, rank: 0 };
+      if (key.includes(q) || (kana && kana.includes(q))) return { n, rank: 1 };
+      return null;
+    })
+    .filter(Boolean);
+  return [...hits.filter((x) => x.rank === 0), ...hits.filter((x) => x.rank === 1)].slice(0, limit).map((x) => x.n);
+}
+
+const library = { busy: false, error: '' };
+
+function recordsSection() {
+  const names = recordedExerciseNames();
+  if (!names.length) {
+    return section('部位別の記録', null, h('p', { class: 'empty', text: '筋トレを保存すると、種目ごとの最新の記録が部位ごとにまとまります。' }));
+  }
+  const byPart = new Map(PARTS.map((p) => [p, []]));
+  names.forEach((n) => byPart.get(partOf(n)).push(n));
+  const body = h('div');
+  body.append(state.settings.apiKey
+    ? h('button', { type: 'button', class: 'btn ghost small', disabled: library.busy, text: library.busy ? 'AIが記録を見ています…' : 'AIに重量アップを相談', onClick: askAiAboutWeights })
+    : h('p', { class: 'hint', text: '設定でClaude APIのキーを入れると、AIにも相談できます。' }));
+  if (library.error) body.append(h('p', { class: 'error-text', text: library.error }));
+  for (const part of PARTS) {
+    const list = byPart.get(part);
+    if (!list.length && !MAIN_PARTS.includes(part)) continue;
+    body.append(h('h3', { class: 'part-title', text: part }),
+      list.length ? h('div', { class: 'list' }, list.map(recordRow)) : h('p', { class: 'empty', text: 'まだ記録がありません' }));
+  }
+  return section('部位別の記録', `${names.length}種目`, body);
+}
+
+function aiNote(ai) {
+  return h('p', { class: 'ai-note', text: `AI（${shortDate(dateKey(new Date(ai.at)))}）：${ai.text}` });
+}
+
+function recordRow(name) {
+  const last = exerciseHistory(name, 1)[0];
+  const prog = progressionFor(name);
+  const ai = metaOf(name).ai;
+  return h('button', { type: 'button', class: 'row record-row', onClick: () => exerciseSheet(name) },
+    h('div', { class: 'grow' },
+      h('div', { class: 'title', text: name }),
+      h('div', { class: 'desc', text: setsSummary(last.sets, last) }),
+      prog?.short ? h('span', { class: prog.level === 'up' ? 'badge up' : 'badge', text: prog.short }) : null,
+      ai ? aiNote(ai) : null),
+    h('span', { class: 'row-date', text: shortDate(last.date) }));
+}
+
+function exerciseSheet(name) {
+  openSheet((sheet, close) => {
+    const draw = () => {
+      const hist = exerciseHistory(name, 5);
+      const prog = progressionFor(name);
+      const part = partOf(name);
+      const goal = targetRepsFor(name);
+      const ai = metaOf(name).ai;
+      const change = (patch) => {
+        setMeta(name, patch);
+        draw();
+        rerenderKeepScroll();
+      };
+      sheet.replaceChildren(
+        h('div', { class: 'grabber' }),
+        h('h2', { text: name }),
+        prog ? h('p', { class: 'hint', text: prog.text }) : null,
+        ai ? aiNote(ai) : null,
+        h('div', { class: 'field' }, h('span', { text: '部位' }),
+          h('div', { class: 'chips' }, PARTS.map((p) => h('button', {
+            type: 'button',
+            class: p === part ? 'chip on' : 'chip',
+            'aria-pressed': p === part ? 'true' : 'false',
+            text: p,
+            onClick: () => change({ part: p }),
+          })))),
+        h('div', { class: 'field' }, h('span', { text: '目標回数（最後のセットで目標+2回を2回続けたら重量アップ）' }),
+          h('div', { style: { maxWidth: '220px' } },
+            stepper(String(goal), '回', () => change({ targetReps: Math.max(1, goal - 1) }), () => change({ targetReps: goal + 1 }), `${name}の目標回数`))),
+        h('div', { class: 'field' }, h('span', { text: '最近の記録' }),
+          h('div', { class: 'list' }, hist.map((e) => {
+            const rm = estimateOneRm(e);
+            return h('div', { class: 'row' },
+              h('div', { class: 'grow' }, h('div', { class: 'title', text: fmtDateJp(e.date) }), h('div', { class: 'desc', text: setsSummary(e.sets, e) })),
+              rm ? h('span', { class: 'row-date', text: `推定1RM ${fmtNum(rm)}kg` }) : null);
+          }))),
+        h('div', { class: 'sheet-actions' }, h('button', { type: 'button', class: 'btn quiet', text: '閉じる', onClick: close })));
+    };
+    draw();
+  });
+}
+
+async function askAiAboutWeights() {
+  const names = recordedExerciseNames();
+  if (library.busy || !names.length) return;
+  library.busy = true;
+  library.error = '';
+  rerenderKeepScroll();
+  try {
+    const lines = names.map((name) => {
+      const hist = exerciseHistory(name, 4);
+      const prog = progressionFor(name);
+      return `- ${name}（${partOf(name)}、目標${targetRepsFor(name)}回、計算の判定: ${prog ? prog.text : 'なし'}）: ${hist.map((e) => `${shortDate(e.date)} ${setsSummary(e.sets, e)}`).join(' / ')}`;
+    });
+    const text = await callClaude({
+      model: state.settings.chatModel,
+      // thinking counts toward this limit, and the answer grows with the number of exercises
+      maxTokens: 8000,
+      system: 'あなたは筋トレのコーチです。種目ごとの直近の記録（日付、重さ、各セットの回数）と目標回数を見て、次回の重さと回数を提案します。「最後のセットで目標+2回を2回続けたら重量を上げる」という2-for-2ルールの判定も参考にします。無理な増量は勧めず、回数が落ちている時は重さを据え置くか下げる提案をします。各種目1〜2文の日本語で答えます。出力はJSONだけにしてください。形式: {"items":[{"name":"種目名","advice":"提案","nextKg":次回の重さの数値（自重の種目は加重の値）}]}',
+      messages: [{ role: 'user', content: `体重: ${fmtNum(state.settings.bodyWeightKg)}kg\n${lines.join('\n')}` }],
+    });
+    const json = extractJson(text);
+    const items = Array.isArray(json?.items) ? json.items : [];
+    const at = Date.now();
+    let applied = 0;
+    for (const it of items) {
+      if (!it || !names.includes(it.name) || typeof it.advice !== 'string') continue;
+      setMeta(it.name, { ai: { text: it.advice.slice(0, 200), at, nextKg: Number.isFinite(Number(it.nextKg)) ? Number(it.nextKg) : null } });
+      applied += 1;
+    }
+    if (!applied) throw new Error('AIの返事を読み取れませんでした。もう一度試してください。');
+  } catch (e) {
+    library.error = e.message;
+  }
+  library.busy = false;
+  rerenderKeepScroll();
 }
 
 /* ------------------------------------------------------------------ */
