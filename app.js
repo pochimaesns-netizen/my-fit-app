@@ -2,7 +2,7 @@
 // All records stay in this device's storage. AI features call the Claude API
 // directly from the browser with the user's own key (stored only on this device).
 
-const APP_VERSION = '1.0.7';
+const APP_VERSION = '1.0.8';
 const STORAGE_KEY = 'kitae.v1';
 const API_URL = 'https://api.anthropic.com/v1/messages';
 
@@ -158,6 +158,8 @@ function defaultState() {
       restSec: 180,
       autoRest: true,
       weightStepKg: 2.5,
+      dumbbellStepKg: 2,
+      trainingGoal: 'hypertrophy',
       habits: ['ビタパワー', 'クレアチン', '水分補給'],
       apiKey: '',
       chatModel: 'claude-opus-5-5',
@@ -191,7 +193,7 @@ function defaultState() {
     habitLog: {},
     // levelMl stays null until the first tap tells the app how full the bottle is
     water: { bottleMl: 2000, levelMl: null, log: [] },
-    // per exercise name: { part, targetReps, ai }
+    // per exercise name: { part, profile, repMin, repMax, stepKg, ai }
     exerciseMeta: {},
     chat: [],
   };
@@ -821,6 +823,7 @@ function startSession(template) {
   state.session = { templateId: template.id, templateName: template.name, startedAt: Date.now(), exercises };
   save();
   render();
+  template.exercises.forEach((e) => classifyExercise(e.name));
 }
 
 function buildExercise(name, setCount, weightKg, reps, bodyweight) {
@@ -854,23 +857,25 @@ function sessionScreen() {
         onClick: () => { unlockAudio(); startRestTimer(state.settings.restSec, '休憩', { compact: true }); },
       }))));
 
-  const step = Number(state.settings.weightStepKg) || 2.5;
   const bodyWeight = Number(state.settings.bodyWeightKg) || 0;
   s.exercises.forEach((ex, ei) => {
     const prev = previousSetsFor(ex.name);
     const bw = isBw(ex);
+    // the gym's next weight for this equipment, e.g. 10kg → 12kg for dumbbells
+    const step = stepFor(ex.name);
     const block = h('div', { class: 'exercise' },
       h('div', { class: 'exercise-head' },
         h('h3', { text: ex.name }),
         bw ? h('button', { type: 'button', class: 'link-btn', text: `体重 ${fmtNum(bodyWeight)}kg`, onClick: editBodyWeightSheet }) : null),
+      h('button', { type: 'button', class: 'ex-profile', text: profileLine(ex.name), onClick: () => exerciseSheet(ex.name) }),
       h('p', { class: 'prev', text: prev ? `前回 ${fmtDateJp(prev.date)}：${setsSummary(prev.sets, prev)}` : '初めての種目です' }));
     const prog = prev ? progressionFor(ex.name) : null;
-    if (prog?.level === 'up') {
+    if (prog && (prog.level === 'up' || prog.level === 'down')) {
       block.append(h('div', { class: 'prog-hint' },
-        h('span', { text: '重量アップのタイミングです' }),
+        h('span', { text: prog.hint }),
         h('button', { type: 'button', class: 'link-btn', text: `${weightLabel(prog.nextKg, bw)}にする`, onClick: () => updateSet(ei, 0, { weightKg: prog.nextKg }) })));
-    } else if (prog?.level === 'soon') {
-      block.append(h('p', { class: 'prog-hint', text: `最後のセットで${prog.goal + 2}回できたら、次回は重量アップです` }));
+    } else if (prog?.hint) {
+      block.append(h('p', { class: 'prog-hint', text: prog.hint }));
     }
     ex.sets.forEach((set, si) => {
       const minus = () => updateSet(ei, si, { weightKg: Math.max(bw ? -bodyWeight : 0, Math.round((set.weightKg - step) * 10) / 10) });
@@ -905,6 +910,18 @@ function sessionScreen() {
           onClick: (e) => toggleSet(ei, si, e.currentTarget),
         }, icon('check'))));
     });
+    // how hard the last set was; used to judge when to add weight
+    if (ex.sets.length && ex.sets[ex.sets.length - 1].done) {
+      block.append(h('div', { class: 'effort' },
+        h('span', { class: 'effort-label', text: '最後のセットのきつさ' }),
+        h('div', { class: 'chips' }, Object.entries(EFFORT_LABEL).map(([key, text]) => h('button', {
+          type: 'button',
+          class: ex.effort === key ? 'chip on' : 'chip',
+          'aria-pressed': ex.effort === key ? 'true' : 'false',
+          text,
+          onClick: () => setEffort(ei, key),
+        })))));
+    }
     block.append(h('div', { class: 'exercise-foot' },
       h('button', { type: 'button', class: 'link-btn', text: 'セットを追加', onClick: () => addSet(ei) }),
       ex.sets.length > 1 ? h('button', { type: 'button', class: 'link-btn', text: '最後のセットを消す', onClick: () => removeLastSet(ei) }) : null,
@@ -933,6 +950,7 @@ function sessionScreen() {
     save();
     rerenderKeepScroll();
     toast(`${name}を追加しました`);
+    classifyExercise(name);
   };
   const drawSuggest = () => {
     const query = input.value.trim();
@@ -979,6 +997,7 @@ function sessionScreen() {
     save();
     render();
     toast(`${parsed.name}を追加しました`);
+    classifyExercise(parsed.name);
   };
   addBtn.addEventListener('click', submit);
   input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); submit(); } });
@@ -1099,6 +1118,15 @@ function addSet(ei) {
   const sets = state.session.exercises[ei].sets;
   const last = sets[sets.length - 1] || { weightKg: 0, reps: 0 };
   sets.push({ weightKg: last.weightKg, reps: last.reps, done: false });
+  // the effort was for the old last set
+  delete state.session.exercises[ei].effort;
+  save();
+  rerenderKeepScroll();
+}
+
+function setEffort(ei, effort) {
+  const ex = state.session.exercises[ei];
+  ex.effort = ex.effort === effort ? null : effort;
   save();
   rerenderKeepScroll();
 }
@@ -1178,8 +1206,9 @@ function finishSession() {
   const exercises = state.session.exercises
     .map((e) => {
       const sets = e.sets.filter((x) => x.done).map(({ weightKg, reps }) => ({ weightKg, reps }));
+      const effort = e.effort && e.sets[e.sets.length - 1]?.done ? { effort: e.effort } : {};
       // body weight is kept with the record, since it changes over time
-      return isBw(e) ? { name: e.name, bodyweight: true, bodyWeightKg: bodyWeight, sets } : { name: e.name, sets };
+      return isBw(e) ? { name: e.name, bodyweight: true, bodyWeightKg: bodyWeight, sets, ...effort } : { name: e.name, sets, ...effort };
     })
     .filter((e) => e.sets.length);
   if (!exercises.length) {
@@ -1323,22 +1352,75 @@ function editTemplateSheet(template) {
 /* ------------------------------------------------------------------ */
 const PARTS = ['肩', '腕', '胸', '背', '脚', '腹', 'その他'];
 const MAIN_PARTS = ['肩', '腕', '胸', '背'];
+const KIND_LABEL = { compound: '多関節', isolation: '単関節' };
+const EQUIP_LABEL = { barbell: 'バーベル', dumbbell: 'ダンベル', machine: 'マシン', cable: 'ケーブル', bodyweight: '自重', other: 'その他' };
+const SOURCE_LABEL = { table: '内蔵の種目表', ai: 'AIの判定', user: '自分で設定', guess: '名前から推測' };
+const GOAL_LABEL = { hypertrophy: '筋肥大', strength: '筋力', both: '両方' };
+const EFFORT_LABEL = { easy: '余裕（あと3回以上）', ok: 'ちょうど（あと1〜2回）', max: '限界（0回）' };
+const EFFORT_SHORT = { easy: '余裕あり', ok: 'あと1〜2回', max: '限界' };
 
-// common exercises for suggestions: [name, part, reading of a kanji name]
+// starting rep ranges per goal; "small" is for small muscles moved with light weights (forearms, side delts, calves, abs)
+const REP_RANGES = {
+  hypertrophy: { compound: [8, 12], isolation: [10, 15], small: [12, 20] },
+  strength: { compound: [3, 6], isolation: [6, 10], small: [8, 12] },
+  both: { compound: [6, 10], isolation: [8, 12], small: [10, 15] },
+};
+// smallest weight jump by equipment; dumbbells come from the settings
+const EQUIP_STEP = { barbell: 2.5, machine: 5, cable: 5, bodyweight: 2.5 };
+
+// built-in exercises: part, multi-joint (c) or single-joint (i), equipment, main muscles
 const COMMON_EXERCISES = [
-  ['ベンチプレス', '胸'], ['インクラインベンチプレス', '胸'], ['ダンベルプレス', '胸'], ['インクラインダンベルプレス', '胸'],
-  ['ダンベルフライ', '胸'], ['チェストプレス', '胸'], ['ペックフライ', '胸'], ['ケーブルクロスオーバー', '胸'], ['ディップス', '胸'],
-  ['腕立て伏せ', '胸', 'うでたてふせ'],
-  ['ラットプルダウン', '背'], ['懸垂', '背', 'けんすい'], ['チンニング', '背'], ['ベントオーバーロウ', '背'], ['ワンハンドロウ', '背'],
-  ['シーテッドロウ', '背'], ['ケーブルロウ', '背'], ['デッドリフト', '背'], ['バックエクステンション', '背'], ['シュラッグ', '背'],
-  ['ショルダープレス', '肩'], ['ダンベルショルダープレス', '肩'], ['サイドレイズ', '肩'], ['フロントレイズ', '肩'], ['リアレイズ', '肩'],
-  ['アップライトロウ', '肩'], ['フェイスプル', '肩'],
-  ['バーベルカール', '腕'], ['ダンベルカール', '腕'], ['ハンマーカール', '腕'], ['インクラインカール', '腕'], ['プリーチャーカール', '腕'],
-  ['トライセプスプレスダウン', '腕'], ['フレンチプレス', '腕'], ['キックバック', '腕'], ['ナローベンチプレス', '腕'],
-  ['リストカール', '腕'], ['リバースリストカール', '腕'],
-  ['スクワット', '脚'], ['レッグプレス', '脚'], ['レッグエクステンション', '脚'], ['レッグカール', '脚'], ['ランジ', '脚'], ['カーフレイズ', '脚'],
-  ['クランチ', '腹'], ['腹筋', '腹', 'ふっきん'], ['レッグレイズ', '腹'], ['アブローラー', '腹'],
-];
+  ['ベンチプレス', '胸', 'c', 'barbell', '大胸筋・上腕三頭筋・三角筋前部'],
+  ['インクラインベンチプレス', '胸', 'c', 'barbell', '大胸筋上部・三角筋前部・上腕三頭筋'],
+  ['ダンベルプレス', '胸', 'c', 'dumbbell', '大胸筋・上腕三頭筋・三角筋前部'],
+  ['インクラインダンベルプレス', '胸', 'c', 'dumbbell', '大胸筋上部・三角筋前部'],
+  ['ダンベルフライ', '胸', 'i', 'dumbbell', '大胸筋'],
+  ['チェストプレス', '胸', 'c', 'machine', '大胸筋・上腕三頭筋'],
+  ['ペックフライ', '胸', 'i', 'machine', '大胸筋'],
+  ['ケーブルクロスオーバー', '胸', 'i', 'cable', '大胸筋'],
+  ['ディップス', '胸', 'c', 'bodyweight', '大胸筋下部・上腕三頭筋'],
+  ['腕立て伏せ', '胸', 'c', 'bodyweight', '大胸筋・上腕三頭筋', { reading: 'うでたてふせ' }],
+  ['ラットプルダウン', '背', 'c', 'machine', '広背筋・上腕二頭筋'],
+  ['懸垂', '背', 'c', 'bodyweight', '広背筋・上腕二頭筋', { reading: 'けんすい' }],
+  ['チンニング', '背', 'c', 'bodyweight', '広背筋・上腕二頭筋'],
+  ['ベントオーバーロウ', '背', 'c', 'barbell', '広背筋・僧帽筋・菱形筋'],
+  ['ワンハンドロウ', '背', 'c', 'dumbbell', '広背筋・僧帽筋'],
+  ['シーテッドロウ', '背', 'c', 'machine', '広背筋・僧帽筋・菱形筋'],
+  ['ケーブルロウ', '背', 'c', 'cable', '広背筋・僧帽筋・菱形筋'],
+  ['デッドリフト', '背', 'c', 'barbell', '脊柱起立筋・大殿筋・ハムストリングス'],
+  ['バックエクステンション', '背', 'i', 'other', '脊柱起立筋'],
+  ['シュラッグ', '背', 'i', 'dumbbell', '僧帽筋'],
+  ['ショルダープレス', '肩', 'c', 'machine', '三角筋・上腕三頭筋'],
+  ['ダンベルショルダープレス', '肩', 'c', 'dumbbell', '三角筋・上腕三頭筋'],
+  ['サイドレイズ', '肩', 'i', 'dumbbell', '三角筋中部', { small: true }],
+  ['フロントレイズ', '肩', 'i', 'dumbbell', '三角筋前部', { small: true }],
+  ['リアレイズ', '肩', 'i', 'dumbbell', '三角筋後部', { small: true }],
+  ['アップライトロウ', '肩', 'c', 'barbell', '三角筋・僧帽筋'],
+  ['フェイスプル', '肩', 'i', 'cable', '三角筋後部・僧帽筋', { small: true }],
+  ['バーベルカール', '腕', 'i', 'barbell', '上腕二頭筋'],
+  ['ダンベルカール', '腕', 'i', 'dumbbell', '上腕二頭筋'],
+  ['ハンマーカール', '腕', 'i', 'dumbbell', '腕橈骨筋・上腕筋'],
+  ['インクラインカール', '腕', 'i', 'dumbbell', '上腕二頭筋'],
+  ['プリーチャーカール', '腕', 'i', 'barbell', '上腕二頭筋'],
+  ['トライセプスプレスダウン', '腕', 'i', 'cable', '上腕三頭筋'],
+  ['フレンチプレス', '腕', 'i', 'dumbbell', '上腕三頭筋'],
+  ['キックバック', '腕', 'i', 'dumbbell', '上腕三頭筋', { small: true }],
+  ['ナローベンチプレス', '腕', 'c', 'barbell', '上腕三頭筋・大胸筋'],
+  ['リストカール', '腕', 'i', 'dumbbell', '前腕屈筋群', { small: true }],
+  ['リバースリストカール', '腕', 'i', 'dumbbell', '前腕伸筋群', { small: true }],
+  ['スクワット', '脚', 'c', 'barbell', '大腿四頭筋・大殿筋・ハムストリングス'],
+  ['レッグプレス', '脚', 'c', 'machine', '大腿四頭筋・大殿筋'],
+  ['レッグエクステンション', '脚', 'i', 'machine', '大腿四頭筋'],
+  ['レッグカール', '脚', 'i', 'machine', 'ハムストリングス'],
+  ['ランジ', '脚', 'c', 'dumbbell', '大腿四頭筋・大殿筋'],
+  ['カーフレイズ', '脚', 'i', 'machine', '下腿三頭筋（ふくらはぎ）', { small: true }],
+  ['クランチ', '腹', 'i', 'bodyweight', '腹直筋', { small: true }],
+  ['腹筋', '腹', 'i', 'bodyweight', '腹直筋', { small: true, reading: 'ふっきん' }],
+  ['レッグレイズ', '腹', 'i', 'bodyweight', '腹直筋下部・腸腰筋', { small: true }],
+  ['アブローラー', '腹', 'i', 'other', '腹直筋・体幹', { small: true }],
+].map(([name, part, kind, equip, muscles, opts = {}]) => ({
+  name, part, kind: kind === 'c' ? 'compound' : 'isolation', equip, muscles, small: Boolean(opts.small), reading: opts.reading || '',
+}));
 
 // for names not in the list; the more specific groups come first (レッグカール before カール)
 const PART_RULES = [
@@ -1359,19 +1441,66 @@ const shortDate = (key) => {
 };
 const weightLabel = (kg, bw) => (bw ? `自重${fmtAdded(kg)}` : `${fmtNum(kg)}kg`);
 const metaOf = (name) => state.exerciseMeta[name] || {};
+const tableEntry = (name) => COMMON_EXERCISES.find((x) => x.name === name) || null;
 
 function setMeta(name, patch) {
   state.exerciseMeta[name] = { ...metaOf(name), ...patch };
   save();
 }
 
+// a first guess from the name alone, for exercises outside the built-in list
+function guessProfile(name) {
+  const rule = PART_RULES.find(([, re]) => re.test(name));
+  let equip = 'other';
+  if (/ダンベル|DB/i.test(name)) equip = 'dumbbell';
+  else if (/バーベル|BB|EZ|スミス/i.test(name)) equip = 'barbell';
+  else if (/ケーブル|プーリー|ロープ|プレスダウン/.test(name)) equip = 'cable';
+  else if (/マシン|レッグプレス|チェストプレス|ラットプル|プルダウン|ペック|レッグエクステンション|レッグカール|シーテッド/.test(name)) equip = 'machine';
+  else if (isBodyweightName(name)) equip = 'bodyweight';
+  let kind = 'isolation';
+  if (/カール|レイズ|フライ|エクステンション|キックバック|プレスダウン|シュラッグ|クランチ|クロスオーバー/.test(name)) kind = 'isolation';
+  else if (/プレス|ロウ|ロー|スクワット|デッドリフト|懸垂|チン|プル|ディップス|腕立て|ランジ|クリーン|スナッチ|スラスト/.test(name)) kind = 'compound';
+  const small = /リスト|前腕|カーフ|サイドレイズ|リアレイズ|フロントレイズ|クランチ|腹筋|レッグレイズ/.test(name);
+  return { part: rule ? rule[0] : 'その他', kind, equip, muscles: '', small, source: 'guess' };
+}
+
+// what the app knows about an exercise: the built-in list or a guess, with the AI's answer and the user's own changes on top
+function profileOf(name) {
+  const t = tableEntry(name);
+  const base = t ? { part: t.part, kind: t.kind, equip: t.equip, muscles: t.muscles, small: t.small, source: 'table' } : guessProfile(name);
+  return { ...base, ...(metaOf(name).profile || {}) };
+}
+
 function partOf(name) {
   const meta = metaOf(name);
   if (PARTS.includes(meta.part)) return meta.part;
-  const common = COMMON_EXERCISES.find(([n]) => n === name);
-  if (common) return common[1];
-  const rule = PART_RULES.find(([, re]) => re.test(name));
-  return rule ? rule[0] : 'その他';
+  const part = profileOf(name).part;
+  return PARTS.includes(part) ? part : 'その他';
+}
+
+// the next weight the gym actually has
+function stepFor(name) {
+  const meta = metaOf(name);
+  if (meta.stepKg > 0) return meta.stepKg;
+  const equip = profileOf(name).equip;
+  if (equip === 'dumbbell') return Number(state.settings.dumbbellStepKg) || 2;
+  return EQUIP_STEP[equip] || Number(state.settings.weightStepKg) || 2.5;
+}
+
+function repRangeFor(name) {
+  const meta = metaOf(name);
+  if (meta.repMin > 0 && meta.repMax >= meta.repMin) return [meta.repMin, meta.repMax];
+  const p = profileOf(name);
+  const ranges = REP_RANGES[state.settings.trainingGoal] || REP_RANGES.hypertrophy;
+  if (p.small) return ranges.small;
+  return p.kind === 'compound' ? ranges.compound : ranges.isolation;
+}
+
+function profileLine(name) {
+  if (classifying.has(name)) return 'AIが種目を判定しています…';
+  const p = profileOf(name);
+  const [lo, hi] = repRangeFor(name);
+  return [p.muscles || partOf(name), KIND_LABEL[p.kind], `${EQUIP_LABEL[p.equip] || 'その他'} ${fmtNum(stepFor(name))}kg刻み`, `目標${lo}〜${hi}回`].join('｜');
 }
 
 // saved sessions of one exercise, newest first
@@ -1379,7 +1508,7 @@ function exerciseHistory(name, limit = 6) {
   const out = [];
   for (const w of state.workouts) {
     const ex = w.exercises.find((e) => e.name === name);
-    if (ex && ex.sets.length) out.push({ date: w.date, sets: ex.sets, bodyweight: ex.bodyweight === true, bodyWeightKg: ex.bodyWeightKg });
+    if (ex && ex.sets.length) out.push({ date: w.date, sets: ex.sets, bodyweight: ex.bodyweight === true, bodyWeightKg: ex.bodyWeightKg, effort: ex.effort || null });
     if (out.length >= limit) break;
   }
   return out;
@@ -1390,16 +1519,6 @@ function recordedExerciseNames() {
   const seen = new Set();
   for (const w of state.workouts) for (const e of w.exercises) seen.add(e.name);
   return [...seen];
-}
-
-function targetRepsFor(name) {
-  const meta = metaOf(name);
-  if (meta.targetReps) return meta.targetReps;
-  for (const t of state.templates) {
-    const e = t.exercises.find((x) => x.name === name);
-    if (e && Number(e.reps) > 0) return Number(e.reps);
-  }
-  return 10;
 }
 
 // Epley estimate from the best set; left out for sets over 15 reps, where it is unreliable
@@ -1413,23 +1532,89 @@ function estimateOneRm(entry) {
   return best ? Math.round(best * 10) / 10 : null;
 }
 
-// "2-for-2": two or more reps over the goal on the last set, two sessions in a row at the same weight
+// the weight actually moved: body weight plus the added weight for bodyweight exercises
+const loadOf = (entry, kg) => (entry.bodyweight ? (Number(entry.bodyWeightKg) || Number(state.settings.bodyWeightKg) || 0) + kg : kg);
+const epley = (load, reps) => load * (1 + reps / 30);
+const repsAt = (oneRm, load) => (load > 0 ? 30 * (oneRm / load - 1) : 0);
+const avgReps = (sets) => sets.reduce((a, s) => a + s.reps, 0) / sets.length;
+
+// sets done at the heaviest weight of the day
+function workingSets(entry) {
+  const top = Math.max(...entry.sets.map((s) => s.weightKg));
+  return { top, sets: entry.sets.filter((s) => s.weightKg === top) };
+}
+
+/*
+ * When to add weight, and how much (the 判定のしくみ sheet explains this to the user):
+ * - ready: every working set at the top of the rep range in two sessions in a row (2-for-2),
+ *   or in one session that felt easy (3 or more reps left);
+ * - how much: one step of the equipment, only if the estimated reps at the new weight (Epley)
+ *   stay at or above the bottom of the range; otherwise keep the weight and add reps.
+ */
 function progressionFor(name) {
   const hist = exerciseHistory(name, 2);
   if (!hist.length) return null;
-  const goal = targetRepsFor(name);
-  const lastSetOf = (entry) => entry.sets[entry.sets.length - 1];
-  const last = hist[0];
-  const over = (entry) => lastSetOf(entry).reps >= goal + 2;
-  const step = Number(state.settings.weightStepKg) || 2.5;
-  if (over(last) && hist[1] && lastSetOf(hist[1]).weightKg === lastSetOf(last).weightKg && over(hist[1])) {
-    const nextKg = Math.round((lastSetOf(last).weightKg + step) * 10) / 10;
-    const label = weightLabel(nextKg, last.bodyweight);
-    return { level: 'up', goal, nextKg, short: `↑ 次は${label}`, text: `重量を上げるタイミングです。次は${label}で${goal}回を目指しましょう。` };
+  const [lo, hi] = repRangeFor(name);
+  const step = stepFor(name);
+  const [last, prev] = hist;
+  const { top, sets } = workingSets(last);
+  const prevSets = prev && workingSets(prev).top === top ? workingSets(prev).sets : null;
+  const range = `${lo}〜${hi}回`;
+  const label = (kg) => weightLabel(kg, last.bodyweight);
+  const lowest = (ss) => Math.min(...ss.map((s) => s.reps));
+  const atTop = sets.every((s) => s.reps >= hi);
+  const prevAtTop = Boolean(prevSets) && prevSets.every((s) => s.reps >= hi);
+  const base = { lo, hi, step };
+
+  if (atTop && (prevAtTop || last.effort === 'easy')) {
+    const why = prevAtTop ? `2回続けて全セット${hi}回（範囲の上限）に届きました` : `全セット${hi}回に届き、あと3回以上の余裕がありました`;
+    const nextKg = Math.round((top + step) * 100) / 100;
+    const curLoad = loadOf(last, top);
+    const nextLoad = loadOf(last, nextKg);
+    if (!(curLoad > 0)) {
+      return { ...base, level: 'up', nextKg, short: `↑ 次は${label(nextKg)}`, hint: `重量アップ：${label(nextKg)}`, text: `${why}。${label(nextKg)}にしてみましょう。` };
+    }
+    const oneRm = Math.min(...sets.map((s) => epley(curLoad, s.reps)));
+    const predicted = Math.floor(repsAt(oneRm, nextLoad) + 1e-9);
+    const pct = Math.round((step / curLoad) * 100);
+    if (predicted >= lo) {
+      return {
+        ...base, level: 'up', nextKg, pct, predicted,
+        short: `↑ 次は${label(nextKg)}`,
+        hint: `重量アップ：${label(nextKg)}（+${pct}%・約${predicted}回の計算）`,
+        text: `${why}。${label(nextKg)}（+${pct}%）にしても約${predicted}回できる計算で、範囲（${range}）に収まります。`,
+      };
+    }
+    const need = Math.ceil(repsAt(epley(nextLoad, lo), curLoad) - 1e-9);
+    return {
+      ...base, level: 'reps', nextKg, pct, predicted, need,
+      short: `回数で伸ばす（${need}回で${label(nextKg)}へ）`,
+      hint: `回数で伸ばす：全セット${need}回できたら${label(nextKg)}へ`,
+      text: `${why}。ただ${label(nextKg)}は+${pct}%で、約${Math.max(predicted, 0)}回に下がり範囲（${range}）を下回る計算です。重さはそのままで回数を伸ばし、全セット${need}回できたら${label(nextKg)}にしましょう。`,
+    };
   }
-  if (over(last)) return { level: 'soon', goal, short: 'もうすぐ重量アップ', text: `最後のセットで${goal + 2}回以上できました。次回もできたら重量アップです。` };
-  if (last.sets.every((s) => s.reps >= goal)) return { level: 'keep', goal, short: `全セット${goal}回クリア`, text: `全セットで目標の${goal}回に届いています。最後のセットで${goal + 2}回を目指しましょう。` };
-  return { level: 'build', goal, short: '', text: `この重さで、全セット${goal}回を目指しましょう。` };
+  if (atTop) {
+    return { ...base, level: 'soon', short: 'もうすぐ重量アップ', hint: `全セット${hi}回をもう一度できたら重量アップ`, text: `前回は全セット${hi}回（範囲の上限）に届きました。次回も届いたら、重さを上げるか判定します。` };
+  }
+  if (prevSets && lowest(sets) <= lo - 2 && lowest(prevSets) <= lo - 2) {
+    const downKg = Math.max(last.bodyweight ? -(Number(last.bodyWeightKg) || 0) : 0, Math.round((top - step) * 100) / 100);
+    if (downKg < top) {
+      const why = state.settings.trainingGoal === 'strength' ? 'まず範囲の回数をこなせる重さにしましょう。' : '筋肥大は軽めの重さでも、限界近くまでやれば効果があります。';
+      return { ...base, level: 'down', nextKg: downKg, short: `↓ ${label(downKg)}に下げる`, hint: `回数が下限に届かない日が続いています：${label(downKg)}がおすすめ`, text: `2回続けて範囲の下限（${lo}回）より2回以上少ない回数でした。${label(downKg)}に下げて範囲に入れましょう。${why}` };
+    }
+  }
+  if (prevSets && avgReps(sets) <= avgReps(prevSets) - 1) {
+    const a = fmtNum(Math.round(avgReps(prevSets) * 10) / 10);
+    const b = fmtNum(Math.round(avgReps(sets) * 10) / 10);
+    return { ...base, level: 'hold', short: '据え置き', hint: '前回より回数が落ちています。重さは据え置き', text: `前回より回数が落ちています（平均${a}回→${b}回）。重さは据え置きで、睡眠や疲れも見直しましょう。` };
+  }
+  if (last.effort === 'easy') {
+    return { ...base, level: 'push', short: '余裕あり：回数を増やす', hint: `前回は余裕あり：上限の${hi}回まで増やしましょう`, text: `前回はあと3回以上の余裕がありました。十分な強度の目安は限界の2〜3回手前なので、範囲の上限（${hi}回）まで回数を増やしましょう。` };
+  }
+  if (sets.every((s) => s.reps >= lo)) {
+    return { ...base, level: 'keep', short: '', hint: '', text: `範囲（${range}）に入っています。全セット${hi}回を2回続けたら、重さを上げるか判定します。` };
+  }
+  return { ...base, level: 'build', short: '', hint: '', text: `全セット${lo}回（範囲の下限）を目指しましょう。重さは据え置きです。` };
 }
 
 // names to offer when adding an exercise: recorded ones first, then menus, then the common list
@@ -1444,7 +1629,7 @@ function knownExerciseNames() {
   };
   recordedExerciseNames().forEach(add);
   state.templates.forEach((t) => t.exercises.forEach((e) => add(e.name)));
-  COMMON_EXERCISES.forEach(([n]) => add(n));
+  COMMON_EXERCISES.forEach((x) => add(x.name));
   return out;
 }
 
@@ -1452,8 +1637,8 @@ function suggestExercises(query, exclude = [], limit = 8) {
   const q = normName(String(query).split(/[0-9０-９]/)[0]);
   if (!q) return [];
   const reading = (n) => {
-    const c = COMMON_EXERCISES.find(([x]) => x === n);
-    return c && c[2] ? normName(c[2]) : '';
+    const c = tableEntry(n);
+    return c && c.reading ? normName(c.reading) : '';
   };
   const hits = knownExerciseNames()
     .filter((n) => !exclude.includes(n))
@@ -1469,6 +1654,56 @@ function suggestExercises(query, exclude = [], limit = 8) {
 }
 
 const library = { busy: false, error: '' };
+const classifying = new Set();
+
+// asks the AI once what a new exercise is; the answer is kept, so each name costs one call
+async function classifyExercise(name, force = false) {
+  if (!state.settings.apiKey || classifying.has(name)) return;
+  if (!force && (tableEntry(name) || metaOf(name).profile)) return;
+  classifying.add(name);
+  rerenderKeepScroll();
+  let message = '';
+  try {
+    const text = await callClaude({
+      model: state.settings.fastModel,
+      // thinking counts toward this limit
+      maxTokens: 2000,
+      system: 'あなたは筋トレ種目の判定役です。種目名（略称や言い間違いを含む）から、どんな種目かを判定します。出力はJSONだけにしてください。形式: {"exercise":true,"part":"肩|腕|胸|背|脚|腹|その他のどれか","muscles":"主に使う筋肉（日本語で1〜3個、・区切り）","kind":"compound（多関節）かisolation（単関節）","equip":"barbell|dumbbell|machine|cable|bodyweight|otherのどれか","small":前腕・三角筋中部や後部・ふくらはぎ・腹筋のように軽い重さで鍛える小さい筋肉が主ならtrue、それ以外はfalse}。筋トレの種目名だと判断できないときは {"exercise":false} だけを返してください。',
+      messages: [{ role: 'user', content: name }],
+    });
+    const j = extractJson(text);
+    if (!j || j.exercise === false) throw new Error(`「${name}」がどんな種目か、AIでも判定できませんでした。名前を確かめてください。`);
+    const profile = { source: 'ai', at: Date.now(), small: j.small === true };
+    if (PARTS.includes(j.part)) profile.part = j.part;
+    if (KIND_LABEL[j.kind]) profile.kind = j.kind;
+    if (EQUIP_LABEL[j.equip]) profile.equip = j.equip;
+    if (typeof j.muscles === 'string' && j.muscles.trim()) profile.muscles = j.muscles.trim().slice(0, 40);
+    if (!profile.kind && !profile.equip && !profile.muscles) throw new Error('AIの返事を読み取れませんでした。種目のシートの「AIで判定し直す」で試してください。');
+    setMeta(name, { profile });
+  } catch (e) {
+    message = e.message;
+  }
+  classifying.delete(name);
+  rerenderKeepScroll();
+  toast(message || `${name}：${profileLine(name)}`, { duration: 4500 });
+}
+
+function rulesSheet() {
+  openSheet((sheet, close) => {
+    sheet.append(
+      h('h2', { text: '重量アップの判定のしくみ' }),
+      h('ol', { class: 'rules' },
+        h('li', { text: `回数の範囲：目的（いまは${GOAL_LABEL[state.settings.trainingGoal] || '筋肥大'}）と種目の種類から初期値を決めます。筋肥大なら多関節8〜12回、単関節10〜15回、小さい筋肉12〜20回です。これは一般的な目安で、研究で決まった数字ではありません。筋肥大は軽めから重めまで幅広い回数で起こるので、種目ごとに変えてOKです。` }),
+        h('li', { text: '上げるタイミング：2回続けて、全セットで範囲の上限に届いたとき（NSCAの「2-for-2ルール」と同じ考え方）。あと3回以上の余裕があった日は1回でOKです。' }),
+        h('li', { text: '上げる幅：器具の一番小さい刻みです。上げたあとに何回できるかをEpley式で推定し、範囲の下限以上できるときだけ重さを上げます（ACSMの2009年の指針は、1回あたり2〜10%の増量を勧めています）。' }),
+        h('li', { text: '下限に届かないとき：重さはそのままで回数を伸ばします。重さを上げる方法と回数を増やす方法で、筋肉の増え方は同じくらいだったという研究があります（Plotkinら 2022）。' }),
+        h('li', { text: 'きつさ：限界の2〜3回手前が、十分な強度の目安のひとつです（ACSM 2026）。あと3回以上できた日は軽すぎるので、回数を増やします。' }),
+        h('li', { text: '回数が落ちたとき：前回より平均1回以上落ちたら据え置き、2回続けて下限より2回以上少なければ1段階下げます。ここは研究ではなく、無理をしないための目安のルールです。' })),
+      h('p', { class: 'hint', text: '参考：ACSM（アメリカスポーツ医学会）の公式見解（2009年・2026年）、NSCAの2-for-2ルール、Plotkinら 2022、Schoenfeldら 2021、Robinsonら 2024' }),
+      h('p', { class: 'hint', text: '推定はあくまで目安です。痛みがあるときやフォームが崩れるときは、判定に関係なく重さを上げないでください。' }),
+      h('div', { class: 'sheet-actions' }, h('button', { type: 'button', class: 'btn quiet', text: '閉じる', onClick: close })));
+  });
+}
 
 function recordsSection() {
   const names = recordedExerciseNames();
@@ -1481,6 +1716,7 @@ function recordsSection() {
   body.append(state.settings.apiKey
     ? h('button', { type: 'button', class: 'btn ghost small', disabled: library.busy, text: library.busy ? 'AIが記録を見ています…' : 'AIに重量アップを相談', onClick: askAiAboutWeights })
     : h('p', { class: 'hint', text: '設定でClaude APIのキーを入れると、AIにも相談できます。' }));
+  body.append(h('button', { type: 'button', class: 'link-btn rules-link', text: `判定のしくみ（目的：${GOAL_LABEL[state.settings.trainingGoal] || '筋肥大'}）`, onClick: rulesSheet }));
   if (library.error) body.append(h('p', { class: 'error-text', text: library.error }));
   for (const part of PARTS) {
     const list = byPart.get(part);
@@ -1492,7 +1728,7 @@ function recordsSection() {
 }
 
 function aiNote(ai) {
-  return h('p', { class: 'ai-note', text: `AI（${shortDate(dateKey(new Date(ai.at)))}）：${ai.text}` });
+  return h('p', { class: 'ai-note', text: `AI（${shortDate(dateKey(new Date(ai.at)))}）：${ai.text}${ai.basis ? `（根拠：${ai.basis}）` : ''}` });
 }
 
 function recordRow(name) {
@@ -1502,7 +1738,7 @@ function recordRow(name) {
   return h('button', { type: 'button', class: 'row record-row', onClick: () => exerciseSheet(name) },
     h('div', { class: 'grow' },
       h('div', { class: 'title', text: name }),
-      h('div', { class: 'desc', text: setsSummary(last.sets, last) }),
+      h('div', { class: 'desc', text: `${setsSummary(last.sets, last)}${last.effort ? `（${EFFORT_SHORT[last.effort]}）` : ''}` }),
       prog?.short ? h('span', { class: prog.level === 'up' ? 'badge up' : 'badge', text: prog.short }) : null,
       ai ? aiNote(ai) : null),
     h('span', { class: 'row-date', text: shortDate(last.date) }));
@@ -1514,36 +1750,63 @@ function exerciseSheet(name) {
       const hist = exerciseHistory(name, 5);
       const prog = progressionFor(name);
       const part = partOf(name);
-      const goal = targetRepsFor(name);
+      const p = profileOf(name);
+      const [lo, hi] = repRangeFor(name);
+      const step = stepFor(name);
       const ai = metaOf(name).ai;
       const change = (patch) => {
         setMeta(name, patch);
         draw();
         rerenderKeepScroll();
       };
+      const changeProfile = (patch) => change({ profile: { ...(metaOf(name).profile || {}), ...patch, source: 'user' } });
+      const chipRow = (items, current, onPick) => h('div', { class: 'chips' }, items.map(([value, text]) => h('button', {
+        type: 'button',
+        class: value === current ? 'chip on' : 'chip',
+        'aria-pressed': value === current ? 'true' : 'false',
+        text,
+        onClick: () => onPick(value),
+      })));
       sheet.replaceChildren(
         h('div', { class: 'grabber' }),
         h('h2', { text: name }),
-        prog ? h('p', { class: 'hint', text: prog.text }) : null,
+        h('p', { class: 'hint', text: prog ? prog.text : 'まだ記録がありません。保存すると、ここに判定が出ます。' }),
         ai ? aiNote(ai) : null,
-        h('div', { class: 'field' }, h('span', { text: '部位' }),
-          h('div', { class: 'chips' }, PARTS.map((p) => h('button', {
+        h('div', { class: 'field' }, h('span', { text: `種目の理解（${SOURCE_LABEL[p.source] || '名前から推測'}）` }),
+          h('p', { class: 'profile-muscles', text: classifying.has(name) ? 'AIが種目を判定しています…' : (p.muscles ? `主に使う筋肉：${p.muscles}` : '主に使う筋肉はまだわかりません') }),
+          chipRow(Object.entries(KIND_LABEL), p.kind, (v) => changeProfile({ kind: v })),
+          chipRow(Object.entries(EQUIP_LABEL), p.equip, (v) => changeProfile({ equip: v })),
+          chipRow([[false, 'ふつうの筋肉'], [true, '小さい筋肉（前腕・肩の横など）']], p.small, (v) => changeProfile({ small: v })),
+          state.settings.apiKey ? h('button', {
             type: 'button',
-            class: p === part ? 'chip on' : 'chip',
-            'aria-pressed': p === part ? 'true' : 'false',
-            text: p,
-            onClick: () => change({ part: p }),
-          })))),
-        h('div', { class: 'field' }, h('span', { text: '目標回数（最後のセットで目標+2回を2回続けたら重量アップ）' }),
+            class: 'link-btn',
+            disabled: classifying.has(name),
+            text: 'AIで判定し直す',
+            onClick: async () => {
+              const pending = classifyExercise(name, true);
+              draw();
+              await pending;
+              draw();
+            },
+          }) : null),
+        h('div', { class: 'field' }, h('span', { text: '部位' }), chipRow(PARTS.map((x) => [x, x]), part, (v) => change({ part: v }))),
+        h('div', { class: 'field' }, h('span', { text: `回数の範囲（下限〜上限）目的：${GOAL_LABEL[state.settings.trainingGoal] || '筋肥大'}` }),
+          h('div', { class: 'field-row' },
+            stepper(String(lo), '回', () => change({ repMin: Math.max(1, lo - 1), repMax: hi }), () => change({ repMin: Math.min(hi, lo + 1), repMax: hi }), `${name}の回数の下限`),
+            stepper(String(hi), '回', () => change({ repMin: lo, repMax: Math.max(lo, hi - 1) }), () => change({ repMin: lo, repMax: hi + 1 }), `${name}の回数の上限`))),
+        h('div', { class: 'field' }, h('span', { text: '重さの刻み（ジムで次に重いものとの差）' }),
           h('div', { style: { maxWidth: '220px' } },
-            stepper(String(goal), '回', () => change({ targetReps: Math.max(1, goal - 1) }), () => change({ targetReps: goal + 1 }), `${name}の目標回数`))),
+            stepper(fmtNum(step), 'kg', () => change({ stepKg: Math.max(0.5, Math.round((step - 0.5) * 10) / 10) }), () => change({ stepKg: Math.round((step + 0.5) * 10) / 10 }), `${name}の重さの刻み`))),
         h('div', { class: 'field' }, h('span', { text: '最近の記録' }),
-          h('div', { class: 'list' }, hist.map((e) => {
+          hist.length ? h('div', { class: 'list' }, hist.map((e) => {
             const rm = estimateOneRm(e);
             return h('div', { class: 'row' },
-              h('div', { class: 'grow' }, h('div', { class: 'title', text: fmtDateJp(e.date) }), h('div', { class: 'desc', text: setsSummary(e.sets, e) })),
+              h('div', { class: 'grow' },
+                h('div', { class: 'title', text: fmtDateJp(e.date) }),
+                h('div', { class: 'desc', text: `${setsSummary(e.sets, e)}${e.effort ? `（${EFFORT_SHORT[e.effort]}）` : ''}` })),
               rm ? h('span', { class: 'row-date', text: `推定1RM ${fmtNum(rm)}kg` }) : null);
-          }))),
+          })) : h('p', { class: 'empty', text: 'まだ記録がありません' })),
+        h('button', { type: 'button', class: 'link-btn', text: '判定のしくみ（根拠）', onClick: rulesSheet }),
         h('div', { class: 'sheet-actions' }, h('button', { type: 'button', class: 'btn quiet', text: '閉じる', onClick: close })));
     };
     draw();
@@ -1557,16 +1820,27 @@ async function askAiAboutWeights() {
   library.error = '';
   rerenderKeepScroll();
   try {
+    const goal = GOAL_LABEL[state.settings.trainingGoal] || '筋肥大';
     const lines = names.map((name) => {
       const hist = exerciseHistory(name, 4);
       const prog = progressionFor(name);
-      return `- ${name}（${partOf(name)}、目標${targetRepsFor(name)}回、計算の判定: ${prog ? prog.text : 'なし'}）: ${hist.map((e) => `${shortDate(e.date)} ${setsSummary(e.sets, e)}`).join(' / ')}`;
+      const p = profileOf(name);
+      const [lo, hi] = repRangeFor(name);
+      const info = [partOf(name), p.muscles || '筋肉は不明', KIND_LABEL[p.kind], EQUIP_LABEL[p.equip], `刻み${fmtNum(stepFor(name))}kg`, `範囲${lo}〜${hi}回`, `アプリの判定: ${prog ? prog.text : 'なし'}`].join('、');
+      const records = hist.map((e) => `${shortDate(e.date)} ${setsSummary(e.sets, e)}${e.effort ? `（きつさ: ${EFFORT_SHORT[e.effort]}）` : ''}`).join(' / ');
+      return `- ${name}（${info}）: ${records}`;
     });
     const text = await callClaude({
       model: state.settings.chatModel,
       // thinking counts toward this limit, and the answer grows with the number of exercises
       maxTokens: 8000,
-      system: 'あなたは筋トレのコーチです。種目ごとの直近の記録（日付、重さ、各セットの回数）と目標回数を見て、次回の重さと回数を提案します。「最後のセットで目標+2回を2回続けたら重量を上げる」という2-for-2ルールの判定も参考にします。無理な増量は勧めず、回数が落ちている時は重さを据え置くか下げる提案をします。各種目1〜2文の日本語で答えます。出力はJSONだけにしてください。形式: {"items":[{"name":"種目名","advice":"提案","nextKg":次回の重さの数値（自重の種目は加重の値）}]}',
+      system: `あなたは筋トレのコーチです。目的は${goal}です。種目ごとの記録（日付、重さと各セットの回数、最後のセットのきつさ）、種目の情報（主な筋肉、多関節か単関節か、器具、重さの刻み）、回数の範囲、アプリの計算による判定を見て、次回の重さと回数を提案します。判断は次の根拠に沿ってください。
+1) 2回続けて全セットで範囲の上限に届いたら、重さを上げる候補にする（NSCAの2-for-2ルール。ACSMの2009年の指針では、目標より1〜2回多くできたら2〜10%の増量）。
+2) 上げ幅は器具の刻み単位。上げたあとに範囲の下限を下回りそうなら、重さは据え置きで回数を伸ばす（Plotkinら 2022: 回数を増やす方法でも、重さを増やす方法と同じくらい筋肉が増えた）。
+3) 筋肥大は軽めから重めまで幅広い負荷で起こる（Schoenfeldら 2021、ACSM 2026）。十分な強度の目安のひとつは限界の2〜3回手前（ACSM 2026）。余裕が3回以上なら軽すぎる。
+4) 回数が落ちているときは、据え置くか下げる。
+アプリの判定と違う提案をするときは、その理由を書いてください。痛みやフォームの崩れが疑われるときは、無理に上げないでください。
+adviceは各種目1〜2文、basisは根拠を短く1文（上の1〜4のどれか、または種目の特徴）。出力はJSONだけにしてください。形式: {"items":[{"name":"種目名","advice":"提案","basis":"根拠","nextKg":次回の重さの数値（自重の種目は加重の値）}]}`,
       messages: [{ role: 'user', content: `体重: ${fmtNum(state.settings.bodyWeightKg)}kg\n${lines.join('\n')}` }],
     });
     const json = extractJson(text);
@@ -1575,7 +1849,14 @@ async function askAiAboutWeights() {
     let applied = 0;
     for (const it of items) {
       if (!it || !names.includes(it.name) || typeof it.advice !== 'string') continue;
-      setMeta(it.name, { ai: { text: it.advice.slice(0, 200), at, nextKg: Number.isFinite(Number(it.nextKg)) ? Number(it.nextKg) : null } });
+      setMeta(it.name, {
+        ai: {
+          text: it.advice.slice(0, 200),
+          basis: typeof it.basis === 'string' ? it.basis.slice(0, 120) : '',
+          at,
+          nextKg: Number.isFinite(Number(it.nextKg)) ? Number(it.nextKg) : null,
+        },
+      });
       applied += 1;
     }
     if (!applied) throw new Error('AIの返事を読み取れませんでした。もう一度試してください。');
@@ -2515,6 +2796,20 @@ function openSettings() {
     const waterTraining = h('input', { type: 'number', inputmode: 'numeric', step: '100', min: '200', value: s.waterTrainingMl });
     const restInput = h('input', { type: 'number', inputmode: 'numeric', step: '15', min: '15', value: s.restSec });
     const stepInput = h('input', { type: 'number', inputmode: 'decimal', step: '0.5', min: '0.5', value: s.weightStepKg });
+    const dumbbellStepInput = h('input', { type: 'number', inputmode: 'decimal', step: '0.5', min: '0.5', value: s.dumbbellStepKg });
+    let goal = GOAL_LABEL[s.trainingGoal] ? s.trainingGoal : 'hypertrophy';
+    const goalChips = h('div', { class: 'chips' });
+    const drawGoal = () => goalChips.replaceChildren(...Object.entries(GOAL_LABEL).map(([key, text]) => h('button', {
+      type: 'button',
+      class: key === goal ? 'chip on' : 'chip',
+      'aria-pressed': key === goal ? 'true' : 'false',
+      text,
+      onClick: () => {
+        goal = key;
+        drawGoal();
+      },
+    })));
+    drawGoal();
     const autoRest = h('input', { type: 'checkbox', checked: s.autoRest, style: { width: '22px', height: '22px', accentColor: 'var(--red)' } });
     const habits = h('textarea', { rows: 3, value: s.habits.join('\n') });
     const apiKey = h('input', { type: 'password', value: s.apiKey, autocomplete: 'off', placeholder: 'sk-ant-…', spellcheck: 'false' });
@@ -2536,10 +2831,13 @@ function openSettings() {
       h('div', { class: 'field-row' },
         h('label', { class: 'field' }, h('span', { text: '水・ふだん（mL）' }), waterBase),
         h('label', { class: 'field' }, h('span', { text: '水・運動した日（mL）' }), waterTraining)),
-      h('div', { class: 'field-row' },
-        h('label', { class: 'field' }, h('span', { text: '休憩タイマー（秒）' }), restInput),
-        h('label', { class: 'field' }, h('span', { text: '重さの刻み（kg）' }), stepInput)),
+      h('label', { class: 'field' }, h('span', { text: '休憩タイマー（秒）' }), restInput),
       h('label', { class: 'inline', style: { marginTop: '14px' } }, autoRest, h('span', { text: 'セットを完了したら休憩タイマーを始める' })),
+      h('div', { class: 'field' }, h('span', { text: '筋トレの目的（重量アップの判定に使います）' }), goalChips),
+      h('div', { class: 'field-row' },
+        h('label', { class: 'field' }, h('span', { text: 'ダンベルの刻み（kg）' }), dumbbellStepInput),
+        h('label', { class: 'field' }, h('span', { text: 'その他の器具の刻み（kg）' }), stepInput)),
+      h('p', { class: 'hint', text: 'バーベルは2.5kg、マシンとケーブルは5kg刻みで計算します。種目ごとの刻みは、筋トレ中に種目名の下の説明をタップすると変えられます。' }),
       h('label', { class: 'field' }, h('span', { text: '毎日のチェック項目（1行に1つ）' }), habits),
       h('label', { class: 'field' }, h('span', { text: 'Claude APIのキー' }), apiKey),
       h('p', { class: 'hint' },
@@ -2580,6 +2878,8 @@ function openSettings() {
             s.waterTrainingMl = clamp(parseInt(waterTraining.value, 10) || s.waterTrainingMl, 200, 6000);
             s.restSec = clamp(parseInt(restInput.value, 10) || s.restSec, 15, 900);
             s.weightStepKg = clamp(parseFloat(stepInput.value) || s.weightStepKg, 0.25, 20);
+            s.dumbbellStepKg = clamp(parseFloat(dumbbellStepInput.value) || s.dumbbellStepKg, 0.25, 20);
+            s.trainingGoal = goal;
             s.autoRest = autoRest.checked;
             s.habits = habits.value.split('\n').map((x) => x.trim()).filter(Boolean).slice(0, 12);
             s.apiKey = apiKey.value.trim();
@@ -2813,4 +3113,4 @@ showUpdatedNotice();
 registerServiceWorker();
 
 // exposed for automated checks only
-window.__kitae = { parseWorkoutText, parseDurationText, fmtPace, fmtDuration, haversine, buildContext, get state() { return state; } };
+window.__kitae = { parseWorkoutText, parseDurationText, fmtPace, fmtDuration, haversine, buildContext, progressionFor, profileOf, repRangeFor, stepFor, get state() { return state; } };
