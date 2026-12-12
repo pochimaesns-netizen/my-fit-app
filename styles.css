@@ -377,6 +377,13 @@ button { cursor: pointer; touch-action: manipulation; -webkit-user-select: none;
 .dur span { color: var(--chalk-dim); font-size: var(--s-14); white-space: nowrap; }
 .seg-list { margin: 12px 0 0; padding-left: 1.3em; display: grid; gap: 6px; font-size: var(--s-14); }
 .day-note { margin: 0; white-space: pre-wrap; line-height: 1.75; }
+
+/* ---------- one day's records ---------- */
+.week button.day { padding: 0; border: 0; background: none; color: inherit; font: inherit; cursor: pointer; }
+.day-nav { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 8px; }
+.day-nav h2 { margin: 0; text-align: center; font-size: var(--s-20); }
+.day-nav .link-btn:disabled { opacity: 0.35; }
+.day-water { margin: 0; font-size: var(--s-16); }
 .exercise-foot { display: flex; flex-wrap: wrap; gap: 6px 14px; padding: 6px 0 4px; }
 
 .quick-add { display: flex; gap: 8px; margin-top: 12px; }

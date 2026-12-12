@@ -2,7 +2,7 @@
 // All records stay in this device's storage. AI features call the Claude API
 // directly from the browser with the user's own key (stored only on this device).
 
-const APP_VERSION = '1.0.10';
+const APP_VERSION = '1.0.11';
 const STORAGE_KEY = 'kitae.v1';
 const API_URL = 'https://api.anthropic.com/v1/messages';
 
@@ -697,14 +697,17 @@ function homeScreen() {
     if (lift) liftCount += 1;
     if (run) runCount += 1;
     const cls = ['dot', lift ? 'lift' : '', run ? 'run' : ''].join(' ').trim();
-    return h('div', { class: key === today ? 'day today' : 'day' },
-      h('span', { class: 'dname', text: WEEKDAYS[d.getDay()] }),
-      h('span', { class: cls, text: d.getDate() }));
+    const inner = [h('span', { class: 'dname', text: WEEKDAYS[d.getDay()] }), h('span', { class: cls, text: d.getDate() })];
+    // days up to today open that day's records; days still to come cannot be tapped
+    return key > today
+      ? h('div', { class: 'day' }, inner)
+      : h('button', { type: 'button', class: key === today ? 'day today' : 'day', 'aria-label': `${fmtDateJp(key)}の記録を見る`, onClick: () => daySheet(key) }, inner);
   }));
   frag.append(section('今週', `筋トレ ${liftCount}日、ラン ${runCount}日`, week,
     h('div', { class: 'legend' },
       h('span', null, h('i', { style: { background: 'var(--red)' } }), '筋トレ'),
-      h('span', null, h('i', { style: { border: '3px solid var(--blue)', width: '12px', height: '12px', boxSizing: 'border-box' } }), 'ラン'))));
+      h('span', null, h('i', { style: { border: '3px solid var(--blue)', width: '12px', height: '12px', boxSizing: 'border-box' } }), 'ラン')),
+    h('p', { class: 'hint', text: '日付をタップすると、その日の記録とまとめが見られます。' })));
 
   // protein
   frag.append(h('div', { style: domain('yellow') }, section('たんぱく質', null, proteinBlock(today), quickFoodChips())));
@@ -773,28 +776,96 @@ function fmtTimerLabel(sec) {
 }
 
 /* one comment about the whole day, written by the AI when asked */
-const daily = { busy: false, error: '' };
+// key: the day being summarised while busy; errorKey: the day the last error belongs to
+const daily = { busy: false, key: null, error: '', errorKey: null };
 
-function daySummarySection(key) {
+// the AI comment for one day, with the button to ask for it; redraw refreshes an open sheet
+function dayNoteBody(key, redraw) {
   const note = state.dayNotes[key];
+  const day = key === dateKey() ? '今日' : 'この日';
   const body = h('div');
   if (note) {
     const t = new Date(note.at);
+    const time = `${t.getHours()}:${pad2(t.getMinutes())}`;
     body.append(h('p', { class: 'day-note', text: note.text }),
-      h('p', { class: 'hint', text: `${t.getHours()}:${pad2(t.getMinutes())}までの記録をまとめました` }));
+      h('p', { class: 'hint', text: dateKey(t) === key ? `${time}までの記録をまとめました` : `${fmtDateJp(dateKey(t))} ${time}にまとめました` }));
   } else {
     body.append(h('p', { class: 'hint', text: '筋トレ・ラン・食事・水・チェックをまとめて、AIがひとことコメントします。' }));
   }
-  if (daily.busy) {
-    body.append(h('p', { class: 'hint', text: 'AIが今日の記録を見ています…' }));
+  if (daily.busy && daily.key === key) {
+    body.append(h('p', { class: 'hint', text: `AIが${day}の記録を見ています…` }));
   } else if (state.settings.apiKey) {
     body.append(h('div', { style: { marginTop: '10px' } },
-      h('button', { type: 'button', class: note ? 'link-btn' : 'btn ghost small', text: note ? 'もう一度まとめる' : '今日のまとめをもらう', onClick: askDaySummary })));
+      h('button', {
+        type: 'button',
+        class: note ? 'link-btn' : 'btn ghost small',
+        disabled: daily.busy,
+        text: note ? 'もう一度まとめる' : `${day}のまとめをもらう`,
+        onClick: () => askDaySummary(key, redraw),
+      })));
   } else {
     body.append(h('p', { class: 'hint', text: '設定でClaude APIのキーを入れると使えます。' }));
   }
-  if (daily.error) body.append(h('p', { class: 'error-text', text: daily.error }));
-  return h('div', { style: domain('green') }, section('今日のまとめ', null, body));
+  if (daily.error && daily.errorKey === key) body.append(h('p', { class: 'error-text', text: daily.error }));
+  return body;
+}
+
+function daySummarySection(key) {
+  return h('div', { style: domain('green') }, section('今日のまとめ', null, dayNoteBody(key)));
+}
+
+// one day's records and its AI comment; 前の日／次の日 also reach days outside this week
+function daySheet(startKey) {
+  let key = startKey;
+  openSheet((sheet, close) => {
+    const draw = () => {
+      const today = dateKey();
+      const ws = workoutsOn(key);
+      const rs = runsOn(key);
+      const foods = state.foods.filter((f) => f.date === key);
+      const hl = state.habitLog[key] || {};
+      const habits = state.settings.habits;
+      const move = (days) => {
+        const d = keyToDate(key);
+        d.setDate(d.getDate() + days);
+        key = dateKey(d);
+        draw();
+      };
+      const none = () => h('p', { class: 'empty', text: '記録なし' });
+      sheet.replaceChildren(
+        h('div', { class: 'grabber' }),
+        h('div', { class: 'day-nav' },
+          h('button', { type: 'button', class: 'link-btn', text: '‹ 前の日', onClick: () => move(-1) }),
+          h('h2', { text: key === today ? `今日 ${fmtDateJp(key)}` : fmtDateJp(key) }),
+          h('button', { type: 'button', class: 'link-btn', disabled: key >= today, text: '次の日 ›', onClick: () => move(1) })),
+        h('div', { class: 'field', style: domain('green') }, h('span', { text: 'この日のまとめ' }), dayNoteBody(key, draw)),
+        h('div', { class: 'field' }, h('span', { text: '筋トレ' }),
+          ws.length ? h('div', { class: 'list' }, ws.map((w) => h('div', { class: 'row' },
+            h('div', { class: 'grow' },
+              h('div', { class: 'title', text: w.templateName }),
+              w.exercises.map((e) => h('div', { class: 'desc', text: `${e.name}：${setsSummary(e.sets, e)}${e.effort ? `（${EFFORT_SHORT[e.effort]}）` : ''}` })))))) : none()),
+        h('div', { class: 'field' }, h('span', { text: 'ラン' }),
+          rs.length ? h('div', { class: 'list' }, rs.map((r) => h('div', { class: 'row' },
+            h('div', { class: 'grow' },
+              h('div', { class: 'title', text: r.source === 'treadmill' ? `トレッドミル ${fmtDuration(r.durationSec)}・約${fmtKm(r.distanceM)}km` : `${fmtKm(r.distanceM)}km ${fmtDuration(r.durationSec)}` }),
+              h('div', {
+                class: 'desc',
+                text: r.source === 'treadmill'
+                  ? (r.segments || []).map(segmentText).join('、')
+                  : `${fmtPace(r.distanceM ? r.durationSec / (r.distanceM / 1000) : NaN)}/km${r.source === 'manual' ? '（手入力）' : ''}`,
+              }))))) : none()),
+        h('div', { class: 'field' }, h('span', { text: `食事（たんぱく質 ${fmtNum(proteinOn(key))}g／目標${fmtNum(state.settings.proteinTargetG)}g）` }),
+          foods.length ? h('div', { class: 'list' }, foods.map((f) => h('div', { class: 'row' },
+            h('div', { class: 'grow' },
+              h('div', { class: 'title', text: f.label }),
+              h('div', { class: 'desc', text: `たんぱく質${fmtNum(f.proteinG)}g${f.kcal ? `・約${Math.round(f.kcal)}kcal` : ''}` }))))) : none()),
+        h('div', { class: 'field' }, h('span', { text: '水' }), h('p', { class: 'day-water', text: `${fmtL(waterOn(key))}L（目安${fmtL(waterTargetOn(key))}L）` })),
+        habits.length ? h('div', { class: 'field' }, h('span', { text: '毎日のチェック' }),
+          h('div', { class: 'chips' }, habits.map((x) => h('span', { class: hl[x] ? 'chip on' : 'chip', text: hl[x] ? `✓ ${x}` : x })))) : null,
+        h('div', { class: 'sheet-actions' }, h('button', { type: 'button', class: 'btn quiet', text: '閉じる', onClick: close })));
+    };
+    draw();
+  });
 }
 
 // everything recorded on one day, in plain lines for the AI
@@ -829,19 +900,22 @@ function dayRecordText(key) {
   return lines.join('\n');
 }
 
-async function askDaySummary() {
+async function askDaySummary(key = dateKey(), redraw) {
   if (daily.busy) return;
-  const key = dateKey();
+  const day = key === dateKey() ? '今日' : 'この日';
   daily.busy = true;
+  daily.key = key;
   daily.error = '';
+  daily.errorKey = null;
   rerenderKeepScroll();
+  if (redraw) redraw();
   try {
     const text = await callClaude({
       model: state.settings.chatModel,
       // thinking counts toward this limit
       maxTokens: 4000,
-      system: 'あなたはこのユーザー専属のトレーニングコーチです。今日1日の記録を見て、日本語でまとめのコメントを書きます。最初に今日やったことを一言でまとめます。運動した日は、運動の量（筋トレの種目とセット数、ランやトレッドミルの距離と時間、今週の合計距離）に必ず触れます。次によかった点を記録の数字を使って1〜2個、気になる点や明日へのひとこと（たんぱく質や水が目標に届いていない、休養など）を1〜2個書き、最後に1日全体を見た感想をひとこと添えます。トレッドミルの距離は速度×時間から計算した値なので「約」をつけます。記録にないことは書かず、推測するときは推測だと書きます。医学的な診断はしません。見出しや箇条書きは使わず、3段落・全体で300字くらいにします。',
-      messages: [{ role: 'user', content: `# 今日（${fmtDateJp(key)}）の記録\n${dayRecordText(key)}\n\n# 参考：直近7日間\n${buildContext()}` }],
+      system: 'あなたはこのユーザー専属のトレーニングコーチです。1日分の記録を見て、日本語でまとめのコメントを書きます。最初にその日にやったことを一言でまとめます。運動した日は、運動の量（筋トレの種目とセット数、ランやトレッドミルの距離と時間、今週の合計距離）に必ず触れます。次によかった点を記録の数字を使って1〜2個、気になる点や次に向けたひとこと（たんぱく質や水が目標に届いていない、休養など）を1〜2個書き、最後に1日全体を見た感想をひとこと添えます。トレッドミルの距離は速度×時間から計算した値なので「約」をつけます。記録にないことは書かず、推測するときは推測だと書きます。医学的な診断はしません。見出しや箇条書きは使わず、3段落・全体で300字くらいにします。',
+      messages: [{ role: 'user', content: `# ${day}（${fmtDateJp(key)}）の記録\n${dayRecordText(key)}\n\n# 参考：この日までの7日間\n${buildContext(keyToDate(key))}` }],
     });
     if (!text || !text.trim()) throw new Error('まとめが空でした。もう一度試してください。');
     state.dayNotes[key] = { text: text.trim(), at: Date.now() };
@@ -851,9 +925,12 @@ async function askDaySummary() {
     save();
   } catch (e) {
     daily.error = e.message;
+    daily.errorKey = key;
   }
   daily.busy = false;
+  daily.key = null;
   rerenderKeepScroll();
+  if (redraw) redraw();
 }
 
 function toggleHabit(key, name) {
@@ -3056,7 +3133,8 @@ function buildHistory(chat, max) {
   return out;
 }
 
-function buildContext() {
+// base: the last of the 7 days (today unless a past day is being summarised)
+function buildContext(base = new Date()) {
   const s = state.settings;
   const lines = [];
   lines.push(`- 体重: 約${fmtNum(s.bodyWeightKg)}kg、たんぱく質の目標: 1日${fmtNum(s.proteinTargetG)}g`);
@@ -3064,7 +3142,7 @@ function buildContext() {
   lines.push(`- 毎日のチェック項目: ${s.habits.join('、') || 'なし'}`);
   lines.push(`- 水の目安: ふだん${fmtL(s.waterTargetMl)}L、運動した日${fmtL(s.waterTrainingMl)}L`);
   lines.push('- 直近7日間:');
-  for (const key of lastDays(7)) {
+  for (const key of lastDays(7, base)) {
     const parts = [];
     const ws = workoutsOn(key);
     if (ws.length) parts.push(`筋トレ ${ws.map((w) => `${w.templateName}[${w.exercises.map((e) => `${e.name} ${setsSummary(e.sets, e)}`).join(' / ')}]`).join(' ')}`);
